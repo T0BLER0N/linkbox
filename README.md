@@ -12,16 +12,28 @@
 Из папки проекта:
 
 ```powershell
-node links.ts
+node main.ts
 ```
 
 Либо с автоматическим перезапуском при изменении файла:
 
 ```powershell
-node --watch links.ts
+node --watch main.ts
 ```
 
 Сервер будет доступен по адресу: http://localhost:3000
+
+Путь к файлу данных можно передать вторым аргументом:
+
+```powershell
+node main.ts my-links.json
+```
+
+Порт задаётся переменной окружения `PORT` (по умолчанию `3000`):
+
+```powershell
+$env:PORT = 4000; node main.ts
+```
 
 ## API
 
@@ -59,10 +71,26 @@ curl.exe -s -i -X DELETE http://localhost:3000/links/1
 `.gitignore`, так как содержит локальные данные и создаётся/изменяется во время
 работы сервера.
 
+## Тесты
+
+```powershell
+npm test
+```
+
+Или напрямую через встроенный тест-раннер Node.js:
+
+```powershell
+node --test
+```
+
 ## Структура
 
 ```
-links.ts       — HTTP-сервер и хранилище ссылок (LinkStore)
+store.ts       — класс LinkStore и тип Link
+app.ts         — HTTP-обработчик createApp(store)
+main.ts        — точка входа: чтение PORT/argv, загрузка store, запуск сервера
+store.test.js  — юнит-тесты LinkStore
+api.test.ts    — интеграционные тесты HTTP API
 links.json     — локальные данные (в git не хранится)
 package.json   — манифест проекта (ESM)
 README.md      — описание проекта
