@@ -14,13 +14,13 @@
 Из папки проекта:
 
 ```powershell
-node main.ts
+node src/main.ts
 ```
 
 Либо с автоматическим перезапуском при изменении файла:
 
 ```powershell
-node --watch main.ts
+node --watch src/main.ts
 ```
 
 Сервер будет доступен по адресу: http://localhost:3000
@@ -28,14 +28,23 @@ node --watch main.ts
 Путь к файлу данных можно передать вторым аргументом:
 
 ```powershell
-node main.ts my-links.json
+node src/main.ts my-links.json
 ```
 
 Порт задаётся переменной окружения `PORT` (по умолчанию `3000`):
 
 ```powershell
-$env:PORT = 4000; node main.ts
+$env:PORT = 4000; node src/main.ts
 ```
+
+## Запуск в Docker
+
+```powershell
+docker build -t linkbox .
+docker run --rm -p 3000:3000 linkbox
+```
+
+Сервер будет доступен по адресу: http://localhost:3000.
 
 ## API
 
@@ -88,11 +97,13 @@ node --test
 ## Структура
 
 ```
-store.ts       — класс LinkStore и тип Link
-app.ts         — HTTP-обработчик createApp(store)
-main.ts        — точка входа: чтение PORT/argv, загрузка store, запуск сервера
+src/store.ts   — класс LinkStore и тип Link
+src/app.ts     — HTTP-обработчик createApp(store)
+src/main.ts    — точка входа: чтение PORT/argv, загрузка store, запуск сервера
 store.test.js  — юнит-тесты LinkStore
 api.test.ts    — интеграционные тесты HTTP API
+Dockerfile     — образ Node.js для запуска приложения
+.dockerignore  — файлы, не попадающие в образ
 links.json     — локальные данные (в git не хранится)
 package.json   — манифест проекта (ESM)
 README.md      — описание проекта

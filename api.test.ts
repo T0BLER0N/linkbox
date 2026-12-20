@@ -5,8 +5,8 @@ import type { AddressInfo } from "node:net";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createApp } from "./app.ts";
-import { LinkStore } from "./store.ts";
+import { createApp } from "./src/app.ts";
+import { LinkStore } from "./src/store.ts";
 
 type StartOptions = {
   seed?: unknown;

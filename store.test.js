@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LinkStore } from "./store.ts";
+import { LinkStore } from "./src/store.ts";
 
 async function makeStore(t) {
   const dir = await mkdtemp(join(tmpdir(), "linkbox-store-"));
