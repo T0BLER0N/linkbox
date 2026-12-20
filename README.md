@@ -1,5 +1,7 @@
 # Linkbox
 
+[![CI](https://github.com/T0BLER0N/linkbox/actions/workflows/ci.yml/badge.svg)](https://github.com/T0BLER0N/linkbox/actions/workflows/ci.yml)
+
 Небольшой локальный HTTP-сервер для хранения ссылок. Написан на TypeScript
 и использует только встроенные модули Node.js — внешних зависимостей нет.
 
