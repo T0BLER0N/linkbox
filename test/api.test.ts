@@ -99,6 +99,32 @@ test("GET /links возвращает созданные ссылки", async ()
   }
 });
 
+test("GET /links возвращает ссылки в порядке возрастания id", async () => {
+  const ctx = await startServer();
+  try {
+    const pool = ctx.pool;
+    if (!pool) {
+      throw new Error("test pool is not initialized");
+    }
+
+    await pool.query(
+      `INSERT INTO links (id, url, title)
+       VALUES ($1, $2, $3), ($4, $5, $6)`,
+      [10, "https://ten.example", "", 2, "https://two.example", ""],
+    );
+
+    const response = await fetch(`${ctx.baseUrl}/links`);
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), [
+      { id: 2, url: "https://two.example", title: "" },
+      { id: 10, url: "https://ten.example", title: "" },
+    ]);
+  } finally {
+    await ctx.close();
+  }
+});
+
 test("POST /links создаёт ссылку без title и возвращает 201", async () => {
   const ctx = await startServer();
   try {
@@ -118,6 +144,40 @@ test("POST /links создаёт ссылку без title и возвращае
     assert.deepEqual(list, [
       { id: 1, url: "https://example.com", title: "" },
     ]);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("POST /links не переиспользует id удалённой ссылки (SERIAL)", async () => {
+  const ctx = await startServer();
+  try {
+    const first = await postJson(ctx.baseUrl, {
+      url: "https://one.example",
+    });
+    assert.equal(first.status, 201);
+    const firstLink = await first.json();
+    assert.equal(firstLink.id, 1);
+
+    const second = await postJson(ctx.baseUrl, {
+      url: "https://two.example",
+    });
+    assert.equal(second.status, 201);
+    const secondLink = await second.json();
+    assert.equal(secondLink.id, 2);
+
+    const deleted = await fetch(`${ctx.baseUrl}/links/2`, {
+      method: "DELETE",
+    });
+    assert.equal(deleted.status, 204);
+    await deleted.text();
+
+    const third = await postJson(ctx.baseUrl, {
+      url: "https://three.example",
+    });
+    assert.equal(third.status, 201);
+    const thirdLink = await third.json();
+    assert.equal(thirdLink.id, 3);
   } finally {
     await ctx.close();
   }
