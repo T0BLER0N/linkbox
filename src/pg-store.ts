@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { Pool } from "pg";
-import type { Link } from "./store.ts";
+import type { Link } from "./types.ts";
 
 export class PgLinkStore {
   #pool: Pool;

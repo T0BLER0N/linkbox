@@ -2,29 +2,28 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createApp } from "./src/app.ts";
-import { LinkStore } from "./src/store.ts";
+import type { Pool } from "pg";
+import { createApp, type LinkStoreLike } from "../src/app.ts";
+import { PgLinkStore } from "../src/pg-store.ts";
+import { createTestPool, resetDb } from "./helpers.ts";
 
 type StartOptions = {
-  seed?: unknown;
-  unwritableFile?: boolean;
+  store?: LinkStoreLike;
 };
 
 async function startServer(options: StartOptions = {}) {
-  const dir = await mkdtemp(join(tmpdir(), "linkbox-api-"));
-  const file = options.unwritableFile
-    ? join(dir, "missing", "links.json")
-    : join(dir, "links.json");
+  let pool: Pool | undefined;
+  let store: LinkStoreLike;
 
-  if (options.seed !== undefined) {
-    await writeFile(file, JSON.stringify(options.seed), "utf8");
+  if (options.store) {
+    store = options.store;
+  } else {
+    pool = createTestPool();
+    const pgStore = new PgLinkStore(pool);
+    await pgStore.load();
+    await resetDb(pool);
+    store = pgStore;
   }
-
-  const store = new LinkStore(file);
-  await store.load();
 
   const server = createServer(createApp(store));
   await new Promise<void>((resolve, reject) => {
@@ -33,18 +32,19 @@ async function startServer(options: StartOptions = {}) {
   });
 
   const address = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${address.port}`;
 
   return {
-    baseUrl,
-    file,
+    baseUrl: `http://127.0.0.1:${address.port}`,
     store,
+    pool,
     async close() {
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections();
       });
-      await rm(dir, { recursive: true, force: true });
+      if (pool) {
+        await pool.end();
+      }
     },
   };
 }
@@ -70,17 +70,30 @@ test("GET /links возвращает 200, JSON-тип и пустой спис�
   }
 });
 
-test("GET /links возвращает загруженные ссылки", async () => {
-  const seed = [
-    { id: 1, url: "https://example.com", title: "Example" },
-    { id: 4, url: "https://example.org", title: "" },
-  ];
-  const ctx = await startServer({ seed });
+test("GET /links возвращает созданные ссылки", async () => {
+  const ctx = await startServer();
   try {
+    const first = await postJson(ctx.baseUrl, {
+      url: "https://example.com",
+      title: "Example",
+    });
+    assert.equal(first.status, 201);
+    await first.text();
+
+    const second = await postJson(ctx.baseUrl, {
+      url: "https://example.org",
+      title: "",
+    });
+    assert.equal(second.status, 201);
+    await second.text();
+
     const response = await fetch(`${ctx.baseUrl}/links`);
 
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), seed);
+    assert.deepEqual(await response.json(), [
+      { id: 1, url: "https://example.com", title: "Example" },
+      { id: 2, url: "https://example.org", title: "" },
+    ]);
   } finally {
     await ctx.close();
   }
@@ -196,12 +209,22 @@ test("POST /links возвращает 400 при title не строке", asyn
 });
 
 test("DELETE /links/:id удаляет существующую ссылку и возвращает 204", async () => {
-  const seed = [
-    { id: 1, url: "https://one.example", title: "" },
-    { id: 2, url: "https://two.example", title: "" },
-  ];
-  const ctx = await startServer({ seed });
+  const ctx = await startServer();
   try {
+    const first = await postJson(ctx.baseUrl, {
+      url: "https://one.example",
+      title: "",
+    });
+    assert.equal(first.status, 201);
+    await first.text();
+
+    const second = await postJson(ctx.baseUrl, {
+      url: "https://two.example",
+      title: "",
+    });
+    assert.equal(second.status, 201);
+    await second.text();
+
     const response = await fetch(`${ctx.baseUrl}/links/1`, {
       method: "DELETE",
     });
@@ -213,23 +236,28 @@ test("DELETE /links/:id удаляет существующую ссылку и 
     assert.deepEqual(list, [
       { id: 2, url: "https://two.example", title: "" },
     ]);
-    assert.deepEqual(JSON.parse(await readFile(ctx.file, "utf8")), list);
+    assert.deepEqual(await ctx.store.all(), list);
   } finally {
     await ctx.close();
   }
 });
 
 test("DELETE /links/:id возвращает 404 для несуществующего id", async () => {
-  const seed = [{ id: 1, url: "https://one.example", title: "" }];
-  const ctx = await startServer({ seed });
+  const ctx = await startServer();
   try {
+    const created = await postJson(ctx.baseUrl, {
+      url: "https://one.example",
+      title: "",
+    });
+    const link = await created.json();
+
     const response = await fetch(`${ctx.baseUrl}/links/999`, {
       method: "DELETE",
     });
 
     assert.equal(response.status, 404);
     assert.equal(await response.text(), "link not found");
-    assert.deepEqual(await ctx.store.all(), seed);
+    assert.deepEqual(await ctx.store.all(), [link]);
   } finally {
     await ctx.close();
   }
@@ -258,8 +286,15 @@ test("неизвестные маршруты и методы возвращаю
   }
 });
 
-test("POST /links возвращает 500 при ошибке записи и сервер продолжает работать", async () => {
-  const ctx = await startServer({ unwritableFile: true });
+test("POST /links возвращает 500 при ошибке хранилища и сервер продолжает работать", async () => {
+  const failingStore: LinkStoreLike = {
+    all: async () => [],
+    add: async () => {
+      throw new Error("simulated database error");
+    },
+    remove: async () => false,
+  };
+  const ctx = await startServer({ store: failingStore });
   const originalConsoleError = console.error;
   console.error = () => {};
   try {
@@ -272,6 +307,7 @@ test("POST /links возвращает 500 при ошибке записи и �
 
     const next = await fetch(`${ctx.baseUrl}/links`);
     assert.equal(next.status, 200);
+    assert.deepEqual(await next.json(), []);
   } finally {
     console.error = originalConsoleError;
     await ctx.close();

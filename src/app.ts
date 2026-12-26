@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { Link } from "./store.ts";
+import type { Link } from "./types.ts";
 
 export type LinkStoreLike = {
   all(): Promise<Link[]>;

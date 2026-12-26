@@ -107,26 +107,38 @@ curl.exe -s -i -X DELETE http://localhost:3000/links/1
 
 ## Тесты
 
+Тесты используют отдельную базу `linkbox_test`. Создайте её один раз (при запущенном
+`docker compose`):
+
+```powershell
+docker compose exec db createdb -U postgres linkbox_test
+```
+
+Для тестов добавьте в `.env` строку:
+
+```dotenv
+DATABASE_URL_TEST=postgres://postgres:linkbox@localhost:5432/linkbox_test
+```
+
+Запуск тестов:
+
 ```powershell
 npm test
 ```
 
-Или напрямую через встроенный тест-раннер Node.js:
-
-```powershell
-node --test
-```
+Перед каждым тестом таблица `links` очищается (`TRUNCATE links RESTART IDENTITY`),
+поэтому тесты не зависят от данных друг друга.
 
 ## Структура
 
 ```
-src/store.ts     — файловый LinkStore и тип Link (используется в тестах)
+src/types.ts     — тип Link
 src/pg-store.ts  — PgLinkStore (пул подключений передаётся из main.ts)
 src/schema.sql   — SQL-схема таблицы links
 src/app.ts       — HTTP-обработчик createApp(store)
 src/main.ts      — точка входа: создание Pool, PgLinkStore и HTTP-сервера
-store.test.js    — юнит-тесты LinkStore
-api.test.ts      — интеграционные тесты HTTP API
+test/helpers.ts  — создание тестового пула и очистка тестовой БД
+test/api.test.ts — интеграционные тесты HTTP API
 Dockerfile       — образ Node.js для запуска приложения
 .dockerignore    — файлы, не попадающие в образ
 docker-compose.yml — запуск приложения и PostgreSQL через Docker Compose
