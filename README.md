@@ -71,39 +71,67 @@ docker compose exec db psql -U postgres -d linkbox
 
 ## API
 
-| Метод    | Путь          | Описание                                              |
-|----------|---------------|-------------------------------------------------------|
-| `GET`    | `/links`      | Получить все ссылки (JSON-массив).                    |
-| `POST`   | `/links`      | Добавить ссылку. Тело: `{ "url": "...", "title": "..." }`. `title` необязателен. |
-| `DELETE` | `/links/:id`  | Удалить ссылку по `id`.                               |
+Авторизация:
 
-Коды ответов:
+| Метод    | Путь              | Описание |
+|----------|-------------------|----------|
+| `POST`   | `/auth/register`  | Регистрация. Тело: `{ "email": "...", "password": "..." }`. Возвращает `201 { "id": ..., "email": "..." }`. |
+| `POST`   | `/auth/login`     | Вход. Тело: `{ "email": "...", "password": "..." }`. Возвращает `200 { "token": "..." }`. |
+| `POST`   | `/auth/logout`    | Выход. Нужен `Authorization: Bearer <token>`. Возвращает `204`. |
 
-- `GET /links` — `200`, JSON-массив ссылок.
-- `POST /links` — `201` и созданная ссылка; `400` при некорректном JSON, отсутствующем/пустом `url` или нестроковом `title`.
-- `DELETE /links/:id` — `204` при успехе, `404`, если ссылка не найдена.
+Ссылки:
+
+| Метод    | Путь          | Описание |
+|----------|---------------|----------|
+| `GET`    | `/links`      | Получить ссылки текущего пользователя. Требует Bearer-токен. |
+| `POST`   | `/links`      | Добавить ссылку. Тело: `{ "url": "...", "title": "..." }`. `title` необязателен. Требует Bearer-токен. |
+| `DELETE` | `/links/:id`  | Удалить свою ссылку по `id`. Требует Bearer-токен. |
+
+Все ошибки возвращаются в JSON-виде: `{ "error": "текст ошибки" }`.
+
+- `POST /auth/register` — `201`; `409`, если email уже зарегистрирован; `400` при некорректных данных.
+- `POST /auth/login` — `200` и токен; `401` при неверной паре email/пароль.
+- `POST /auth/logout` — `204`; без валидного токена — `401`.
+- `GET /links` — `200`, JSON-массив ссылок пользователя; без токена — `401`.
+- `POST /links` — `201`; `400` при некорректном JSON/данных; без токена — `401`.
+- `DELETE /links/:id` — `204`; `404`, если ссылка не найдена у текущего пользователя; без токена — `401`.
 - Прочие запросы — `404`.
 
-Новый `id` назначается PostgreSQL (`SERIAL`).
+Новый `id` назначается PostgreSQL (`SERIAL`). Ссылки хранятся отдельно для каждого
+пользователя.
 
 ### Примеры запросов (PowerShell / curl.exe)
 
 ```powershell
-# Получить все ссылки
-curl.exe -s http://localhost:3000/links
+# Регистрация
+curl.exe -s -X POST http://localhost:3000/auth/register -H 'Content-Type: application/json' --data-raw '{\"email\":\"user@example.com\",\"password\":\"password123\"}'
+
+# Вход и получение токена
+$login = (curl.exe -s -X POST http://localhost:3000/auth/login -H 'Content-Type: application/json' --data-raw '{\"email\":\"user@example.com\",\"password\":\"password123\"}') | ConvertFrom-Json
+$token = $login.token
+
+# Получить свои ссылки
+curl.exe -s http://localhost:3000/links -H "Authorization: Bearer $token"
 
 # Добавить ссылку
-curl.exe -s -X POST http://localhost:3000/links -H 'Content-Type: application/json' --data-raw '{\"url\":\"https://example.org\",\"title\":\"Example\"}'
+curl.exe -s -X POST http://localhost:3000/links -H 'Content-Type: application/json' -H "Authorization: Bearer $token" --data-raw '{\"url\":\"https://example.org\",\"title\":\"Example\"}'
 
 # Удалить ссылку с id 1
-curl.exe -s -i -X DELETE http://localhost:3000/links/1
+curl.exe -s -i -X DELETE http://localhost:3000/links/1 -H "Authorization: Bearer $token"
+
+# Выйти
+curl.exe -s -i -X POST http://localhost:3000/auth/logout -H "Authorization: Bearer $token"
 ```
 
 ## Хранение данных
 
-Ссылки сохраняются в таблицу `links` в PostgreSQL. Схема таблицы создаётся
-из `src/schema.sql`. Пароль и адрес подключения лежат в локальном `.env`
-(добавлен в `.gitignore`).
+В PostgreSQL хранятся таблицы:
+- `users` — пользователи с уникальным email и хэшем пароля;
+- `sessions` — сессии с хэшем токена, привязкой к пользователю и сроком действия (1 день);
+- `links` — ссылки, привязанные к `user_id`.
+
+Схема создаётся из `src/schema.sql` при старте приложения. Пароль и адрес подключения
+лежат в локальном `.env` (добавлен в `.gitignore`).
 
 ## Тесты
 
@@ -126,17 +154,20 @@ DATABASE_URL_TEST=postgres://postgres:linkbox@localhost:5432/linkbox_test
 npm test
 ```
 
-Перед каждым тестом таблица `links` очищается (`TRUNCATE links RESTART IDENTITY`),
-поэтому тесты не зависят от данных друг друга.
+Перед каждым тестом очищаются таблицы `sessions`, `users` и `links`
+(`TRUNCATE ... RESTART IDENTITY`), поэтому тесты не зависят от данных друг друга.
 
 ## Структура
 
 ```
-src/types.ts     — тип Link
+src/types.ts     — типы Link, PublicUser и UserRecord
+src/auth.ts      — хэширование паролей, проверка паролей, генерация и хэширование токенов
 src/pg-store.ts  — PgLinkStore (пул подключений передаётся из main.ts)
-src/schema.sql   — SQL-схема таблицы links
-src/app.ts       — HTTP-обработчик createApp(store)
-src/main.ts      — точка входа: создание Pool, PgLinkStore и HTTP-сервера
+src/user-store.ts — PgUserStore: пользователи в PostgreSQL
+src/session-store.ts — PgSessionStore: сессии в PostgreSQL
+src/schema.sql   — SQL-схема таблиц users, sessions и links
+src/app.ts       — HTTP API, auth-роуты и проверка Bearer-токена
+src/main.ts      — точка входа: создание Pool, хранилищ и HTTP-сервера
 test/helpers.ts  — создание тестового пула и очистка тестовой БД
 test/api.test.ts — интеграционные тесты HTTP API
 Dockerfile       — образ Node.js для запуска приложения

@@ -14,23 +14,32 @@ export class PgLinkStore {
     await this.#pool.query(schema);
   }
 
-  async all(): Promise<Link[]> {
+  async all(userId: number): Promise<Link[]> {
     const { rows } = await this.#pool.query<Link>(
-      "SELECT id, url, title FROM links ORDER BY id",
+      `SELECT id, url, title
+       FROM links
+       WHERE user_id = $1
+       ORDER BY id`,
+      [userId],
     );
     return rows;
   }
 
-  async add(url: string, title = ""): Promise<Link> {
+  async add(userId: number, url: string, title = ""): Promise<Link> {
     const { rows } = await this.#pool.query<Link>(
-      "INSERT INTO links (url, title) VALUES ($1, $2) RETURNING id, url, title",
-      [url, title],
+      `INSERT INTO links (user_id, url, title)
+       VALUES ($1, $2, $3)
+       RETURNING id, url, title`,
+      [userId, url, title],
     );
     return rows[0];
   }
 
-  async remove(id: number): Promise<boolean> {
-    const result = await this.#pool.query("DELETE FROM links WHERE id = $1", [id]);
+  async remove(userId: number, id: number): Promise<boolean> {
+    const result = await this.#pool.query(
+      "DELETE FROM links WHERE id = $1 AND user_id = $2",
+      [id, userId],
+    );
     return (result.rowCount ?? 0) > 0;
   }
 }

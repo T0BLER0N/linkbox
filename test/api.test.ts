@@ -4,28 +4,27 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Pool } from "pg";
 import { createApp, type LinkStoreLike } from "../src/app.ts";
+import { hashToken } from "../src/auth.ts";
 import { PgLinkStore } from "../src/pg-store.ts";
+import { PgSessionStore } from "../src/session-store.ts";
+import { PgUserStore } from "../src/user-store.ts";
 import { createTestPool, resetDb } from "./helpers.ts";
 
 type StartOptions = {
-  store?: LinkStoreLike;
+  links?: LinkStoreLike;
 };
 
 async function startServer(options: StartOptions = {}) {
-  let pool: Pool | undefined;
-  let store: LinkStoreLike;
+  const pool: Pool = createTestPool();
+  const pgLinks = new PgLinkStore(pool);
+  const users = new PgUserStore(pool);
+  const sessions = new PgSessionStore(pool);
 
-  if (options.store) {
-    store = options.store;
-  } else {
-    pool = createTestPool();
-    const pgStore = new PgLinkStore(pool);
-    await pgStore.load();
-    await resetDb(pool);
-    store = pgStore;
-  }
+  await pgLinks.load();
+  await resetDb(pool);
 
-  const server = createServer(createApp(store));
+  const links = options.links ?? pgLinks;
+  const server = createServer(createApp({ links, users, sessions }));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
@@ -35,32 +34,349 @@ async function startServer(options: StartOptions = {}) {
 
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
-    store,
     pool,
+    links,
+    users,
+    sessions,
     async close() {
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections();
       });
-      if (pool) {
-        await pool.end();
-      }
+      await pool.end();
     },
   };
 }
 
-function postJson(baseUrl: string, payload: unknown) {
-  return fetch(`${baseUrl}/links`, {
+function postJson(url: string, payload: unknown, token?: string) {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+  };
+  if (token) {
+    headers.authorization = `Bearer ${token}`;
+  }
+
+  return fetch(url, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers,
     body: typeof payload === "string" ? payload : JSON.stringify(payload),
   });
 }
 
+function authHeaders(token: string) {
+  return { authorization: `Bearer ${token}` };
+}
+
+async function registerUser(
+  ctx: Awaited<ReturnType<typeof startServer>>,
+  email = "user@example.com",
+  password = "password123",
+) {
+  const response = await postJson(`${ctx.baseUrl}/auth/register`, {
+    email,
+    password,
+  });
+  assert.equal(response.status, 201);
+  return response.json();
+}
+
+async function loginUser(
+  ctx: Awaited<ReturnType<typeof startServer>>,
+  email = "user@example.com",
+  password = "password123",
+) {
+  const response = await postJson(`${ctx.baseUrl}/auth/login`, {
+    email,
+    password,
+  });
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+async function authUser(
+  ctx: Awaited<ReturnType<typeof startServer>>,
+  email = "user@example.com",
+  password = "password123",
+) {
+  const user = await registerUser(ctx, email, password);
+  const { token } = await loginUser(ctx, email, password);
+  return { user, token };
+}
+
+test("POST /auth/register создаёт пользователя с нормализованным email и хэшем пароля", async () => {
+  const ctx = await startServer();
+  try {
+    const response = await postJson(`${ctx.baseUrl}/auth/register`, {
+      email: "  User@Example.com  ",
+      password: "password123",
+    });
+
+    assert.equal(response.status, 201);
+    assert.deepEqual(await response.json(), {
+      id: 1,
+      email: "user@example.com",
+    });
+
+    const { rows } = await ctx.pool.query(
+      "SELECT email, password_hash FROM users WHERE id = 1",
+    );
+    assert.equal(rows[0].email, "user@example.com");
+    assert.notEqual(rows[0].password_hash, "password123");
+    assert.match(rows[0].password_hash, /^[0-9a-f]{32}:[0-9a-f]{128}$/);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("POST /auth/register возвращает 409 для дубликата email", async () => {
+  const ctx = await startServer();
+  try {
+    await registerUser(ctx, "User@Example.com", "password123");
+
+    const response = await postJson(`${ctx.baseUrl}/auth/register`, {
+      email: " user@example.com ",
+      password: "password123",
+    });
+
+    assert.equal(response.status, 409);
+    assert.deepEqual(await response.json(), {
+      error: "email already registered",
+    });
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("POST /auth/register валидирует тело, email и password", async () => {
+  const ctx = await startServer();
+  try {
+    const cases = [
+      { payload: "{broken", error: "invalid JSON body" },
+      { payload: "[]", error: "request body must be a JSON object" },
+      { payload: { password: "password123" }, error: "`email` must be a non-empty string" },
+      { payload: { email: "   ", password: "password123" }, error: "`email` must be a non-empty string" },
+      { payload: { email: "user@example.com", password: "short" }, error: "`password` must be a string with at least 8 characters" },
+      { payload: { email: "user@example.com", password: 12345678 }, error: "`password` must be a string with at least 8 characters" },
+    ];
+
+    for (const testCase of cases) {
+      const response = await postJson(
+        `${ctx.baseUrl}/auth/register`,
+        testCase.payload,
+      );
+
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), { error: testCase.error });
+    }
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("POST /auth/login возвращает токен и сохраняет его хэш", async () => {
+  const ctx = await startServer();
+  try {
+    await registerUser(ctx);
+
+    const response = await postJson(`${ctx.baseUrl}/auth/login`, {
+      email: "user@example.com",
+      password: "password123",
+    });
+
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.match(body.token, /^[0-9a-f]{64}$/);
+
+    const tokenHash = hashToken(body.token);
+    assert.notEqual(tokenHash, body.token);
+
+    const { rows } = await ctx.pool.query(
+      "SELECT token_hash, expires_at > now() AS valid FROM sessions WHERE token_hash = $1",
+      [tokenHash],
+    );
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].token_hash, tokenHash);
+    assert.equal(rows[0].valid, true);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("POST /auth/login возвращает одинаковый 401 для неверного email и пароля", async () => {
+  const ctx = await startServer();
+  try {
+    await registerUser(ctx);
+
+    const wrongEmail = await postJson(`${ctx.baseUrl}/auth/login`, {
+      email: "missing@example.com",
+      password: "password123",
+    });
+    const wrongPassword = await postJson(`${ctx.baseUrl}/auth/login`, {
+      email: "user@example.com",
+      password: "wrong-password",
+    });
+
+    assert.equal(wrongEmail.status, 401);
+    assert.equal(wrongPassword.status, 401);
+    assert.deepEqual(await wrongEmail.json(), {
+      error: "invalid email or password",
+    });
+    assert.deepEqual(await wrongPassword.json(), {
+      error: "invalid email or password",
+    });
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("POST /auth/logout удаляет сессию и требует валидный токен", async () => {
+  const ctx = await startServer();
+  try {
+    const { token } = await authUser(ctx);
+
+    const logout = await fetch(`${ctx.baseUrl}/auth/logout`, {
+      method: "POST",
+      headers: authHeaders(token),
+    });
+    assert.equal(logout.status, 204);
+    assert.equal(await logout.text(), "");
+
+    const afterLogout = await fetch(`${ctx.baseUrl}/links`, {
+      headers: authHeaders(token),
+    });
+    assert.equal(afterLogout.status, 401);
+    assert.deepEqual(await afterLogout.json(), { error: "unauthorized" });
+
+    const noToken = await fetch(`${ctx.baseUrl}/auth/logout`, {
+      method: "POST",
+    });
+    assert.equal(noToken.status, 401);
+    assert.deepEqual(await noToken.json(), { error: "unauthorized" });
+
+    const invalidToken = await fetch(`${ctx.baseUrl}/auth/logout`, {
+      method: "POST",
+      headers: { authorization: "Bearer invalid" },
+    });
+    assert.equal(invalidToken.status, 401);
+    assert.deepEqual(await invalidToken.json(), { error: "unauthorized" });
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("/links требуют валидный токен, просроченная сессия возвращает 401", async () => {
+  const ctx = await startServer();
+  try {
+    const noToken = await fetch(`${ctx.baseUrl}/links`);
+    assert.equal(noToken.status, 401);
+    assert.deepEqual(await noToken.json(), { error: "unauthorized" });
+
+    const postNoToken = await postJson(`${ctx.baseUrl}/links`, {
+      url: "https://example.com",
+    });
+    assert.equal(postNoToken.status, 401);
+    assert.deepEqual(await postNoToken.json(), { error: "unauthorized" });
+
+    const deleteNoToken = await fetch(`${ctx.baseUrl}/links/1`, {
+      method: "DELETE",
+    });
+    assert.equal(deleteNoToken.status, 401);
+
+    const invalidToken = await fetch(`${ctx.baseUrl}/links`, {
+      headers: { authorization: "Bearer invalid" },
+    });
+    assert.equal(invalidToken.status, 401);
+    assert.deepEqual(await invalidToken.json(), { error: "unauthorized" });
+
+    const { user, token } = await authUser(ctx);
+    await ctx.pool.query(
+      "UPDATE sessions SET expires_at = now() - interval '1 second' WHERE user_id = $1",
+      [user.id],
+    );
+
+    const expired = await fetch(`${ctx.baseUrl}/links`, {
+      headers: authHeaders(token),
+    });
+    assert.equal(expired.status, 401);
+    assert.deepEqual(await expired.json(), { error: "unauthorized" });
+
+    const expiredLogout = await fetch(`${ctx.baseUrl}/auth/logout`, {
+      method: "POST",
+      headers: authHeaders(token),
+    });
+    assert.equal(expiredLogout.status, 401);
+    assert.deepEqual(await expiredLogout.json(), { error: "unauthorized" });
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("GET /links возвращает только ссылки текущего пользователя", async () => {
+  const ctx = await startServer();
+  try {
+    const alice = await authUser(ctx, "alice@example.com", "password123");
+    const bob = await authUser(ctx, "bob@example.com", "password123");
+
+    const aliceLinkResponse = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://alice.example", title: "Alice" },
+      alice.token,
+    );
+    assert.equal(aliceLinkResponse.status, 201);
+    const aliceLink = await aliceLinkResponse.json();
+
+    const bobLinkResponse = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://bob.example", title: "Bob" },
+      bob.token,
+    );
+    assert.equal(bobLinkResponse.status, 201);
+    const bobLink = await bobLinkResponse.json();
+
+    const aliceList = await (
+      await fetch(`${ctx.baseUrl}/links`, {
+        headers: authHeaders(alice.token),
+      })
+    ).json();
+    const bobList = await (
+      await fetch(`${ctx.baseUrl}/links`, {
+        headers: authHeaders(bob.token),
+      })
+    ).json();
+
+    assert.deepEqual(aliceList, [aliceLink]);
+    assert.deepEqual(bobList, [bobLink]);
+
+    const bobDeletesAliceLink = await fetch(
+      `${ctx.baseUrl}/links/${aliceLink.id}`,
+      {
+        method: "DELETE",
+        headers: authHeaders(bob.token),
+      },
+    );
+    assert.equal(bobDeletesAliceLink.status, 404);
+    assert.deepEqual(await bobDeletesAliceLink.json(), {
+      error: "link not found",
+    });
+
+    const aliceListAfterAttempt = await (
+      await fetch(`${ctx.baseUrl}/links`, {
+        headers: authHeaders(alice.token),
+      })
+    ).json();
+    assert.deepEqual(aliceListAfterAttempt, [aliceLink]);
+  } finally {
+    await ctx.close();
+  }
+});
+
 test("GET /links возвращает 200, JSON-тип и пустой список", async () => {
   const ctx = await startServer();
   try {
-    const response = await fetch(`${ctx.baseUrl}/links`);
+    const { token } = await authUser(ctx);
+    const response = await fetch(`${ctx.baseUrl}/links`, {
+      headers: authHeaders(token),
+    });
 
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("content-type"), "application/json");
@@ -73,21 +389,27 @@ test("GET /links возвращает 200, JSON-тип и пустой спис�
 test("GET /links возвращает созданные ссылки", async () => {
   const ctx = await startServer();
   try {
-    const first = await postJson(ctx.baseUrl, {
-      url: "https://example.com",
-      title: "Example",
-    });
+    const { token } = await authUser(ctx);
+
+    const first = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://example.com", title: "Example" },
+      token,
+    );
     assert.equal(first.status, 201);
     await first.text();
 
-    const second = await postJson(ctx.baseUrl, {
-      url: "https://example.org",
-      title: "",
-    });
+    const second = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://example.org", title: "" },
+      token,
+    );
     assert.equal(second.status, 201);
     await second.text();
 
-    const response = await fetch(`${ctx.baseUrl}/links`);
+    const response = await fetch(`${ctx.baseUrl}/links`, {
+      headers: authHeaders(token),
+    });
 
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), [
@@ -102,18 +424,17 @@ test("GET /links возвращает созданные ссылки", async ()
 test("GET /links возвращает ссылки в порядке возрастания id", async () => {
   const ctx = await startServer();
   try {
-    const pool = ctx.pool;
-    if (!pool) {
-      throw new Error("test pool is not initialized");
-    }
+    const { user, token } = await authUser(ctx);
 
-    await pool.query(
-      `INSERT INTO links (id, url, title)
-       VALUES ($1, $2, $3), ($4, $5, $6)`,
-      [10, "https://ten.example", "", 2, "https://two.example", ""],
+    await ctx.pool.query(
+      `INSERT INTO links (id, user_id, url, title)
+       VALUES ($1, $2, $3, $4), ($5, $6, $7, $8)`,
+      [10, user.id, "https://ten.example", "", 2, user.id, "https://two.example", ""],
     );
 
-    const response = await fetch(`${ctx.baseUrl}/links`);
+    const response = await fetch(`${ctx.baseUrl}/links`, {
+      headers: authHeaders(token),
+    });
 
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), [
@@ -128,9 +449,12 @@ test("GET /links возвращает ссылки в порядке возра�
 test("POST /links создаёт ссылку без title и возвращает 201", async () => {
   const ctx = await startServer();
   try {
-    const response = await postJson(ctx.baseUrl, {
-      url: "https://example.com",
-    });
+    const { token } = await authUser(ctx);
+    const response = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://example.com" },
+      token,
+    );
 
     assert.equal(response.status, 201);
     assert.equal(response.headers.get("content-type"), "application/json");
@@ -140,7 +464,9 @@ test("POST /links создаёт ссылку без title и возвращае
       title: "",
     });
 
-    const list = await (await fetch(`${ctx.baseUrl}/links`)).json();
+    const list = await (
+      await fetch(`${ctx.baseUrl}/links`, { headers: authHeaders(token) })
+    ).json();
     assert.deepEqual(list, [
       { id: 1, url: "https://example.com", title: "" },
     ]);
@@ -152,29 +478,38 @@ test("POST /links создаёт ссылку без title и возвращае
 test("POST /links не переиспользует id удалённой ссылки (SERIAL)", async () => {
   const ctx = await startServer();
   try {
-    const first = await postJson(ctx.baseUrl, {
-      url: "https://one.example",
-    });
+    const { token } = await authUser(ctx);
+
+    const first = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://one.example" },
+      token,
+    );
     assert.equal(first.status, 201);
     const firstLink = await first.json();
     assert.equal(firstLink.id, 1);
 
-    const second = await postJson(ctx.baseUrl, {
-      url: "https://two.example",
-    });
+    const second = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://two.example" },
+      token,
+    );
     assert.equal(second.status, 201);
     const secondLink = await second.json();
     assert.equal(secondLink.id, 2);
 
     const deleted = await fetch(`${ctx.baseUrl}/links/2`, {
       method: "DELETE",
+      headers: authHeaders(token),
     });
     assert.equal(deleted.status, 204);
     await deleted.text();
 
-    const third = await postJson(ctx.baseUrl, {
-      url: "https://three.example",
-    });
+    const third = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://three.example" },
+      token,
+    );
     assert.equal(third.status, 201);
     const thirdLink = await third.json();
     assert.equal(thirdLink.id, 3);
@@ -186,10 +521,12 @@ test("POST /links не переиспользует id удалённой ссы
 test("POST /links сохраняет url и title", async () => {
   const ctx = await startServer();
   try {
-    const response = await postJson(ctx.baseUrl, {
-      url: "https://example.com",
-      title: "Example",
-    });
+    const { user, token } = await authUser(ctx);
+    const response = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://example.com", title: "Example" },
+      token,
+    );
 
     assert.equal(response.status, 201);
     assert.deepEqual(await response.json(), {
@@ -197,7 +534,7 @@ test("POST /links сохраняет url и title", async () => {
       url: "https://example.com",
       title: "Example",
     });
-    assert.deepEqual(await ctx.store.all(), [
+    assert.deepEqual(await ctx.links.all(user.id), [
       { id: 1, url: "https://example.com", title: "Example" },
     ]);
   } finally {
@@ -208,10 +545,11 @@ test("POST /links сохраняет url и title", async () => {
 test("POST /links возвращает 400 при некорректном JSON", async () => {
   const ctx = await startServer();
   try {
-    const response = await postJson(ctx.baseUrl, "{broken");
+    const { token } = await authUser(ctx);
+    const response = await postJson(`${ctx.baseUrl}/links`, "{broken", token);
 
     assert.equal(response.status, 400);
-    assert.equal(await response.text(), "invalid JSON body");
+    assert.deepEqual(await response.json(), { error: "invalid JSON body" });
   } finally {
     await ctx.close();
   }
@@ -220,11 +558,14 @@ test("POST /links возвращает 400 при некорректном JSON"
 test("POST /links возвращает 400, если тело не является JSON-объектом", async () => {
   const ctx = await startServer();
   try {
+    const { token } = await authUser(ctx);
     for (const body of ["[]", "null", "42", '"text"']) {
-      const response = await postJson(ctx.baseUrl, body);
+      const response = await postJson(`${ctx.baseUrl}/links`, body, token);
 
       assert.equal(response.status, 400);
-      assert.equal(await response.text(), "request body must be a JSON object");
+      assert.deepEqual(await response.json(), {
+        error: "request body must be a JSON object",
+      });
     }
   } finally {
     await ctx.close();
@@ -234,6 +575,7 @@ test("POST /links возвращает 400, если тело не являет�
 test("POST /links возвращает 400 при отсутствующем или некорректном url", async () => {
   const ctx = await startServer();
   try {
+    const { token } = await authUser(ctx);
     for (const payload of [
       {},
       { url: "" },
@@ -241,10 +583,16 @@ test("POST /links возвращает 400 при отсутствующем и�
       { url: 123 },
       { url: null },
     ]) {
-      const response = await postJson(ctx.baseUrl, payload);
+      const response = await postJson(
+        `${ctx.baseUrl}/links`,
+        payload,
+        token,
+      );
 
       assert.equal(response.status, 400);
-      assert.equal(await response.text(), "`url` must be a non-empty string");
+      assert.deepEqual(await response.json(), {
+        error: "`url` must be a non-empty string",
+      });
     }
   } finally {
     await ctx.close();
@@ -254,14 +602,18 @@ test("POST /links возвращает 400 при отсутствующем и�
 test("POST /links возвращает 400 при title не строке", async () => {
   const ctx = await startServer();
   try {
+    const { token } = await authUser(ctx);
     for (const title of [123, null, {}, []]) {
-      const response = await postJson(ctx.baseUrl, {
-        url: "https://example.com",
-        title,
-      });
+      const response = await postJson(
+        `${ctx.baseUrl}/links`,
+        { url: "https://example.com", title },
+        token,
+      );
 
       assert.equal(response.status, 400);
-      assert.equal(await response.text(), "`title` must be a string");
+      assert.deepEqual(await response.json(), {
+        error: "`title` must be a string",
+      });
     }
   } finally {
     await ctx.close();
@@ -271,32 +623,38 @@ test("POST /links возвращает 400 при title не строке", asyn
 test("DELETE /links/:id удаляет существующую ссылку и возвращает 204", async () => {
   const ctx = await startServer();
   try {
-    const first = await postJson(ctx.baseUrl, {
-      url: "https://one.example",
-      title: "",
-    });
+    const { token } = await authUser(ctx);
+
+    const first = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://one.example", title: "" },
+      token,
+    );
     assert.equal(first.status, 201);
     await first.text();
 
-    const second = await postJson(ctx.baseUrl, {
-      url: "https://two.example",
-      title: "",
-    });
+    const second = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://two.example", title: "" },
+      token,
+    );
     assert.equal(second.status, 201);
     await second.text();
 
     const response = await fetch(`${ctx.baseUrl}/links/1`, {
       method: "DELETE",
+      headers: authHeaders(token),
     });
 
     assert.equal(response.status, 204);
     assert.equal(await response.text(), "");
 
-    const list = await (await fetch(`${ctx.baseUrl}/links`)).json();
+    const list = await (
+      await fetch(`${ctx.baseUrl}/links`, { headers: authHeaders(token) })
+    ).json();
     assert.deepEqual(list, [
       { id: 2, url: "https://two.example", title: "" },
     ]);
-    assert.deepEqual(await ctx.store.all(), list);
   } finally {
     await ctx.close();
   }
@@ -305,19 +663,26 @@ test("DELETE /links/:id удаляет существующую ссылку и 
 test("DELETE /links/:id возвращает 404 для несуществующего id", async () => {
   const ctx = await startServer();
   try {
-    const created = await postJson(ctx.baseUrl, {
-      url: "https://one.example",
-      title: "",
-    });
+    const { token } = await authUser(ctx);
+    const created = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://one.example", title: "" },
+      token,
+    );
     const link = await created.json();
 
     const response = await fetch(`${ctx.baseUrl}/links/999`, {
       method: "DELETE",
+      headers: authHeaders(token),
     });
 
     assert.equal(response.status, 404);
-    assert.equal(await response.text(), "link not found");
-    assert.deepEqual(await ctx.store.all(), [link]);
+    assert.deepEqual(await response.json(), { error: "link not found" });
+
+    const list = await (
+      await fetch(`${ctx.baseUrl}/links`, { headers: authHeaders(token) })
+    ).json();
+    assert.deepEqual(list, [link]);
   } finally {
     await ctx.close();
   }
@@ -328,19 +693,23 @@ test("неизвестные маршруты и методы возвращаю
   try {
     const unknownRoute = await fetch(`${ctx.baseUrl}/unknown`);
     assert.equal(unknownRoute.status, 404);
-    assert.equal(await unknownRoute.text(), "not found");
+    assert.deepEqual(await unknownRoute.json(), { error: "not found" });
+
+    const { token } = await authUser(ctx);
 
     const nonNumericId = await fetch(`${ctx.baseUrl}/links/abc`, {
       method: "DELETE",
+      headers: authHeaders(token),
     });
     assert.equal(nonNumericId.status, 404);
-    assert.equal(await nonNumericId.text(), "not found");
+    assert.deepEqual(await nonNumericId.json(), { error: "not found" });
 
     const wrongMethod = await fetch(`${ctx.baseUrl}/links`, {
       method: "PUT",
+      headers: authHeaders(token),
     });
     assert.equal(wrongMethod.status, 404);
-    assert.equal(await wrongMethod.text(), "not found");
+    assert.deepEqual(await wrongMethod.json(), { error: "not found" });
   } finally {
     await ctx.close();
   }
@@ -354,18 +723,25 @@ test("POST /links возвращает 500 при ошибке хранилищ�
     },
     remove: async () => false,
   };
-  const ctx = await startServer({ store: failingStore });
+  const ctx = await startServer({ links: failingStore });
   const originalConsoleError = console.error;
   console.error = () => {};
   try {
-    const response = await postJson(ctx.baseUrl, {
-      url: "https://example.com",
-    });
+    const { token } = await authUser(ctx);
+    const response = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://example.com" },
+      token,
+    );
 
     assert.equal(response.status, 500);
-    assert.equal(await response.text(), "internal server error");
+    assert.deepEqual(await response.json(), {
+      error: "internal server error",
+    });
 
-    const next = await fetch(`${ctx.baseUrl}/links`);
+    const next = await fetch(`${ctx.baseUrl}/links`, {
+      headers: authHeaders(token),
+    });
     assert.equal(next.status, 200);
     assert.deepEqual(await next.json(), []);
   } finally {

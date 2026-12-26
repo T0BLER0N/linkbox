@@ -3,3 +3,14 @@ export type Link = {
   url: string;
   title: string;
 };
+
+export type PublicUser = {
+  id: number;
+  email: string;
+};
+
+export type UserRecord = {
+  id: number;
+  email: string;
+  passwordHash: string;
+};

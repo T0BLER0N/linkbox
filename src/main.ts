@@ -1,6 +1,8 @@
 import { createServer } from "node:http";
 import { Pool } from "pg";
 import { PgLinkStore } from "./pg-store.ts";
+import { PgSessionStore } from "./session-store.ts";
+import { PgUserStore } from "./user-store.ts";
 import { createApp } from "./app.ts";
 
 const port = Number(process.env.PORT ?? 3000);
@@ -11,10 +13,13 @@ const pool = new Pool({
     "postgres://postgres:postgres@localhost:5432/linkbox",
 });
 
-const store = new PgLinkStore(pool);
-await store.load();
+const links = new PgLinkStore(pool);
+const users = new PgUserStore(pool);
+const sessions = new PgSessionStore(pool);
 
-const app = createApp(store);
+await links.load();
+
+const app = createApp({ links, users, sessions });
 const server = createServer(app);
 
 server.listen(port, () => console.log(`http://localhost:${port}`));
