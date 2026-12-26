@@ -1,2 +1,8 @@
 # Local data of the app (runtime storage)
 links.json
+
+# Installed dependencies
+node_modules/
+
+# Local environment variables (credentials, connection strings)
+.env

@@ -1,12 +1,18 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { LinkStore } from "./store.ts";
+import type { Link } from "./store.ts";
 
-export function createApp(store: LinkStore) {
+export type LinkStoreLike = {
+  all(): Promise<Link[]>;
+  add(url: string, title?: string): Promise<Link>;
+  remove(id: number): Promise<boolean>;
+};
+
+export function createApp(store: LinkStoreLike) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
       if (req.method === "GET" && req.url === "/links") {
         res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify(store.all()));
+        res.end(JSON.stringify(await store.all()));
         return;
       }
 

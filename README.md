@@ -2,49 +2,72 @@
 
 [![CI](https://github.com/T0BLER0N/linkbox/actions/workflows/ci.yml/badge.svg)](https://github.com/T0BLER0N/linkbox/actions/workflows/ci.yml)
 
-Небольшой локальный HTTP-сервер для хранения ссылок. Написан на TypeScript
-и использует только встроенные модули Node.js — внешних зависимостей нет.
+Небольшой локальный HTTP-сервер для хранения ссылок. Написан на TypeScript,
+данные хранит в PostgreSQL.
 
 ## Требования
 
 - Node.js с поддержкой TypeScript без сборки (проверено на Node.js v26.15.0).
+- PostgreSQL (проверено на PostgreSQL 16).
 
 ## Запуск
 
-Из папки проекта:
+Подключение к базе задаётся переменной окружения `DATABASE_URL`. Для локального
+запуска положите её в файл `.env` в корне проекта:
 
-```powershell
-node src/main.ts
+```dotenv
+DATABASE_URL=postgres://postgres:linkbox@localhost:5432/linkbox
 ```
 
-Либо с автоматическим перезапуском при изменении файла:
+После этого:
 
 ```powershell
-node --watch src/main.ts
+npm start
 ```
 
-Сервер будет доступен по адресу: http://localhost:3000
-
-Путь к файлу данных можно передать вторым аргументом:
+или с автоматическим перезапуском при изменении файла:
 
 ```powershell
-node src/main.ts my-links.json
+npm run dev
 ```
+
+Сервер будет доступен по адресу: http://localhost:3000. При старте `PgLinkStore`
+применяет `src/schema.sql` (с `CREATE TABLE IF NOT EXISTS`), поэтому таблица
+создаётся автоматически при первом подключении.
 
 Порт задаётся переменной окружения `PORT` (по умолчанию `3000`):
 
 ```powershell
-$env:PORT = 4000; node src/main.ts
+$env:PORT = 4000; npm start
 ```
 
-## Запуск в Docker
+## Запуск в Docker Compose
+
+Собрать и запустить оба контейнера (PostgreSQL и приложение):
 
 ```powershell
-docker build -t linkbox .
-docker run --rm -p 3000:3000 linkbox
+docker compose up -d --build
 ```
 
 Сервер будет доступен по адресу: http://localhost:3000.
+
+Остановить и удалить контейнеры (данные в volume `pgdata` сохранятся):
+
+```powershell
+docker compose down
+```
+
+Остановить и удалить также данные БД:
+
+```powershell
+docker compose down -v
+```
+
+Подключиться к БД:
+
+```powershell
+docker compose exec db psql -U postgres -d linkbox
+```
 
 ## API
 
@@ -61,7 +84,7 @@ docker run --rm -p 3000:3000 linkbox
 - `DELETE /links/:id` — `204` при успехе, `404`, если ссылка не найдена.
 - Прочие запросы — `404`.
 
-Новый `id` назначается как максимальный существующий `id` + 1.
+Новый `id` назначается PostgreSQL (`SERIAL`).
 
 ### Примеры запросов (PowerShell / curl.exe)
 
@@ -78,9 +101,9 @@ curl.exe -s -i -X DELETE http://localhost:3000/links/1
 
 ## Хранение данных
 
-Ссылки сохраняются в файл `links.json` в папке проекта. Файл добавлен в
-`.gitignore`, так как содержит локальные данные и создаётся/изменяется во время
-работы сервера.
+Ссылки сохраняются в таблицу `links` в PostgreSQL. Схема таблицы создаётся
+из `src/schema.sql`. Пароль и адрес подключения лежат в локальном `.env`
+(добавлен в `.gitignore`).
 
 ## Тесты
 
@@ -97,15 +120,18 @@ node --test
 ## Структура
 
 ```
-src/store.ts   — класс LinkStore и тип Link
-src/app.ts     — HTTP-обработчик createApp(store)
-src/main.ts    — точка входа: чтение PORT/argv, загрузка store, запуск сервера
-store.test.js  — юнит-тесты LinkStore
-api.test.ts    — интеграционные тесты HTTP API
-Dockerfile     — образ Node.js для запуска приложения
-.dockerignore  — файлы, не попадающие в образ
-links.json     — локальные данные (в git не хранится)
-package.json   — манифест проекта (ESM)
-README.md      — описание проекта
-.gitignore     — исключённые из git файлы
+src/store.ts     — файловый LinkStore и тип Link (используется в тестах)
+src/pg-store.ts  — PgLinkStore (пул подключений передаётся из main.ts)
+src/schema.sql   — SQL-схема таблицы links
+src/app.ts       — HTTP-обработчик createApp(store)
+src/main.ts      — точка входа: создание Pool, PgLinkStore и HTTP-сервера
+store.test.js    — юнит-тесты LinkStore
+api.test.ts      — интеграционные тесты HTTP API
+Dockerfile       — образ Node.js для запуска приложения
+.dockerignore    — файлы, не попадающие в образ
+docker-compose.yml — запуск приложения и PostgreSQL через Docker Compose
+.env             — локальные переменные окружения (в git не хранится)
+package.json     — манифест проекта (ESM)
+README.md        — описание проекта
+.gitignore       — исключённые из git файлы
 ```

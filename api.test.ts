@@ -124,7 +124,7 @@ test("POST /links сохраняет url и title", async () => {
       url: "https://example.com",
       title: "Example",
     });
-    assert.deepEqual(ctx.store.all(), [
+    assert.deepEqual(await ctx.store.all(), [
       { id: 1, url: "https://example.com", title: "Example" },
     ]);
   } finally {
@@ -229,7 +229,7 @@ test("DELETE /links/:id возвращает 404 для несуществующ
 
     assert.equal(response.status, 404);
     assert.equal(await response.text(), "link not found");
-    assert.deepEqual(ctx.store.all(), seed);
+    assert.deepEqual(await ctx.store.all(), seed);
   } finally {
     await ctx.close();
   }

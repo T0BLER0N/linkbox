@@ -17,7 +17,7 @@ test("load() не падает при отсутствии файла и ост�
 
   await store.load();
 
-  assert.deepEqual(store.all(), []);
+  assert.deepEqual(await store.all(), []);
 });
 
 test("load() загружает ссылки из JSON-файла", async (t) => {
@@ -30,7 +30,7 @@ test("load() загружает ссылки из JSON-файла", async (t) =>
 
   await store.load();
 
-  assert.deepEqual(store.all(), seeded);
+  assert.deepEqual(await store.all(), seeded);
 });
 
 test("load() отклоняет промис при некорректном JSON", async (t) => {
@@ -44,12 +44,12 @@ test("all() возвращает копии массива и ссылок", asy
   const { store } = await makeStore(t);
   await store.add("https://example.com");
 
-  const links = store.all();
+  const links = await store.all();
   links.push({ id: 99, url: "https://changed.example", title: "Changed" });
   links[0].url = "https://changed.example";
   links[0].title = "Changed";
 
-  assert.deepEqual(store.all(), [
+  assert.deepEqual(await store.all(), [
     { id: 1, url: "https://example.com", title: "" },
   ]);
 });
@@ -119,7 +119,7 @@ test("remove() удаляет ссылку из памяти и файла", asy
   const removed = await store.remove(first.id);
 
   assert.equal(removed, true);
-  assert.deepEqual(store.all(), [second]);
+  assert.deepEqual(await store.all(), [second]);
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")), [second]);
 });
 
@@ -131,7 +131,7 @@ test("remove() возвращает false для несуществующего 
   const removed = await store.remove(999);
 
   assert.equal(removed, false);
-  assert.deepEqual(store.all(), [link]);
+  assert.deepEqual(await store.all(), [link]);
   assert.equal(await readFile(file, "utf8"), before);
 });
 
@@ -140,6 +140,6 @@ test("remove() последней ссылки оставляет пустой �
   const link = await store.add("https://one.example");
 
   assert.equal(await store.remove(link.id), true);
-  assert.deepEqual(store.all(), []);
+  assert.deepEqual(await store.all(), []);
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")), []);
 });

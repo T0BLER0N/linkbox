@@ -24,7 +24,7 @@ export class LinkStore {
     return maxId + 1;
   }
 
-  all(): Link[] {
+  async all(): Promise<Link[]> {
     return this.#links.map((link) => ({ ...link }));
   }
 
