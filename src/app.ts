@@ -74,23 +74,9 @@ function getBearerToken(req: IncomingMessage): string | null {
   return match ? match[1] : null;
 }
 
-function isLoopback(address: string | undefined): boolean {
-  return (
-    address === "127.0.0.1" ||
-    address === "::1" ||
-    address === "::ffff:127.0.0.1"
-  );
-}
-
 function getClientIp(req: IncomingMessage): string {
-  const remoteAddress = req.socket.remoteAddress ?? "unknown";
-
-  // The app is only exposed on loopback, behind Caddy. Trust the forwarded
-  // address only when the direct connection comes from the local proxy.
-  if (!isLoopback(remoteAddress)) {
-    return remoteAddress;
-  }
-
+  // The app is only reachable through Caddy (the Docker port is bound to
+  // 127.0.0.1), so its X-Forwarded-For value is the authoritative client IP.
   const forwarded = req.headers["x-forwarded-for"];
   if (typeof forwarded === "string") {
     const first = forwarded.split(",")[0]?.trim();
@@ -99,7 +85,7 @@ function getClientIp(req: IncomingMessage): string {
     }
   }
 
-  return remoteAddress;
+  return req.socket.remoteAddress ?? "unknown";
 }
 
 function isUniqueViolation(error: unknown): boolean {
