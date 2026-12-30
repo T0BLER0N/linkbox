@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import type { Pool } from "pg";
 import {
   createApp,
+  HEALTH_RATE_LIMIT,
   LOGIN_RATE_LIMIT,
   REGISTER_RATE_LIMIT,
   type LinkStoreLike,
@@ -997,4 +998,34 @@ test("createDbHealthCheck завершается ошибкой при тайм�
   );
 
   assert.equal(await health.check(), false);
+});
+
+test("GET /health ограничивает частоту запросов с одного IP", async () => {
+  const ctx = await startServer();
+  try {
+    for (let i = 0; i < HEALTH_RATE_LIMIT; i += 1) {
+      const response = await fetch(`${ctx.baseUrl}/health`, {
+        headers: { "x-forwarded-for": "203.0.113.60" },
+      });
+      assert.equal(response.status, 200);
+      await response.text();
+    }
+
+    const blocked = await fetch(`${ctx.baseUrl}/health`, {
+      headers: { "x-forwarded-for": "203.0.113.60" },
+    });
+    assert.equal(blocked.status, 429);
+    assert.deepEqual(await blocked.json(), { error: "too many requests" });
+    const retryAfter = Number(blocked.headers.get("retry-after"));
+    assert.ok(Number.isInteger(retryAfter));
+    assert.ok(retryAfter > 0);
+
+    const otherIp = await fetch(`${ctx.baseUrl}/health`, {
+      headers: { "x-forwarded-for": "203.0.113.61" },
+    });
+    assert.equal(otherIp.status, 200);
+    await otherIp.text();
+  } finally {
+    await ctx.close();
+  }
 });

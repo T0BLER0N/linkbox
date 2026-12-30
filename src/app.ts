@@ -34,6 +34,8 @@ export const LOGIN_RATE_LIMIT = 10;
 export const LOGIN_RATE_WINDOW_MS = 5 * 60 * 1000;
 export const REGISTER_RATE_LIMIT = 5;
 export const REGISTER_RATE_WINDOW_MS = 60 * 60 * 1000;
+export const HEALTH_RATE_LIMIT = 60;
+export const HEALTH_RATE_WINDOW_MS = 60 * 1000;
 
 type JsonObject = Record<string, unknown>;
 
@@ -131,12 +133,24 @@ export function createApp({ links, users, sessions, health }: AppDeps) {
     REGISTER_RATE_LIMIT,
     REGISTER_RATE_WINDOW_MS,
   );
+  const healthRateLimiter = new FixedWindowRateLimiter(
+    HEALTH_RATE_LIMIT,
+    HEALTH_RATE_WINDOW_MS,
+  );
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
       const url = req.url ?? "";
 
       if (req.method === "GET" && url === "/health") {
+        const clientIp = getClientIp(req);
+        const limit = healthRateLimiter.consume(clientIp);
+        if (!limit.allowed) {
+          res.setHeader("retry-after", String(limit.retryAfterSeconds));
+          sendError(res, 429, "too many requests");
+          return;
+        }
+
         res.setHeader("cache-control", "no-store");
         if (await health.check()) {
           sendJson(res, 200, { status: "ok" });
