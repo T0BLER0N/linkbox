@@ -3,9 +3,15 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Pool } from "pg";
-import { createApp, type LinkStoreLike } from "../src/app.ts";
+import {
+  createApp,
+  LOGIN_RATE_LIMIT,
+  REGISTER_RATE_LIMIT,
+  type LinkStoreLike,
+} from "../src/app.ts";
 import { hashToken } from "../src/auth.ts";
 import { PgLinkStore } from "../src/pg-store.ts";
+import { FixedWindowRateLimiter } from "../src/rate-limit.ts";
 import { PgSessionStore } from "../src/session-store.ts";
 import { PgUserStore } from "../src/user-store.ts";
 import { createTestPool, resetDb } from "./helpers.ts";
@@ -48,9 +54,15 @@ async function startServer(options: StartOptions = {}) {
   };
 }
 
-function postJson(url: string, payload: unknown, token?: string) {
+function postJson(
+  url: string,
+  payload: unknown,
+  token?: string,
+  extraHeaders: Record<string, string> = {},
+) {
   const headers: Record<string, string> = {
     "content-type": "application/json",
+    ...extraHeaders,
   };
   if (token) {
     headers.authorization = `Bearer ${token}`;
@@ -159,10 +171,12 @@ test("POST /auth/register валидирует тело, email и password", asy
       { payload: { email: "user@example.com", password: 12345678 }, error: "`password` must be a string with at least 8 characters" },
     ];
 
-    for (const testCase of cases) {
+    for (const [index, testCase] of cases.entries()) {
       const response = await postJson(
         `${ctx.baseUrl}/auth/register`,
         testCase.payload,
+        undefined,
+        { "x-forwarded-for": `203.0.113.${index + 1}` },
       );
 
       assert.equal(response.status, 400);
@@ -746,6 +760,168 @@ test("POST /links возвращает 500 при ошибке хранилищ�
     assert.deepEqual(await next.json(), []);
   } finally {
     console.error = originalConsoleError;
+    await ctx.close();
+  }
+});
+
+test("FixedWindowRateLimiter начинает новое окно после истечения", () => {
+  const limiter = new FixedWindowRateLimiter(2, 1000);
+
+  assert.deepEqual(limiter.consume("203.0.113.1", 0), { allowed: true });
+  assert.deepEqual(limiter.consume("203.0.113.1", 100), { allowed: true });
+  assert.deepEqual(limiter.consume("203.0.113.1", 200), {
+    allowed: false,
+    retryAfterSeconds: 1,
+  });
+  assert.deepEqual(limiter.consume("203.0.113.1", 1000), { allowed: true });
+});
+
+test("POST /auth/login ограничивает попытки с одного IP", async () => {
+  const ctx = await startServer();
+  const headers = { "x-forwarded-for": "203.0.113.10" };
+  try {
+    for (let i = 0; i < LOGIN_RATE_LIMIT; i += 1) {
+      const response = await postJson(
+        `${ctx.baseUrl}/auth/login`,
+        { email: "nobody@example.com", password: "password123" },
+        undefined,
+        headers,
+      );
+      assert.equal(response.status, 401);
+      await response.text();
+    }
+
+    const blocked = await postJson(
+      `${ctx.baseUrl}/auth/login`,
+      { email: "nobody@example.com", password: "password123" },
+      undefined,
+      headers,
+    );
+
+    assert.equal(blocked.status, 429);
+    assert.deepEqual(await blocked.json(), { error: "too many requests" });
+    const retryAfter = Number(blocked.headers.get("retry-after"));
+    assert.ok(Number.isInteger(retryAfter));
+    assert.ok(retryAfter > 0);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("POST /auth/login считает лимит отдельно для каждого IP", async () => {
+  const ctx = await startServer();
+  try {
+    for (let i = 0; i < LOGIN_RATE_LIMIT; i += 1) {
+      const response = await postJson(
+        `${ctx.baseUrl}/auth/login`,
+        { email: "nobody@example.com", password: "password123" },
+        undefined,
+        { "x-forwarded-for": "203.0.113.20" },
+      );
+      assert.equal(response.status, 401);
+      await response.text();
+    }
+
+    const blocked = await postJson(
+      `${ctx.baseUrl}/auth/login`,
+      { email: "nobody@example.com", password: "password123" },
+      undefined,
+      { "x-forwarded-for": "203.0.113.20" },
+    );
+    assert.equal(blocked.status, 429);
+    await blocked.text();
+
+    const otherIp = await postJson(
+      `${ctx.baseUrl}/auth/login`,
+      { email: "nobody@example.com", password: "password123" },
+      undefined,
+      { "x-forwarded-for": "203.0.113.21" },
+    );
+    assert.equal(otherIp.status, 401);
+    await otherIp.text();
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Успешный вход сбрасывает счётчик неудачных попыток для IP", async () => {
+  const ctx = await startServer();
+  const headers = { "x-forwarded-for": "203.0.113.30" };
+  try {
+    await registerUser(ctx, "rate-reset@example.com", "password123");
+
+    for (let i = 0; i < 3; i += 1) {
+      const failed = await postJson(
+        `${ctx.baseUrl}/auth/login`,
+        { email: "nobody@example.com", password: "password123" },
+        undefined,
+        headers,
+      );
+      assert.equal(failed.status, 401);
+      await failed.text();
+    }
+
+    const success = await postJson(
+      `${ctx.baseUrl}/auth/login`,
+      { email: "rate-reset@example.com", password: "password123" },
+      undefined,
+      headers,
+    );
+    assert.equal(success.status, 200);
+    await success.text();
+
+    for (let i = 0; i < LOGIN_RATE_LIMIT; i += 1) {
+      const failed = await postJson(
+        `${ctx.baseUrl}/auth/login`,
+        { email: "nobody@example.com", password: "password123" },
+        undefined,
+        headers,
+      );
+      assert.equal(failed.status, 401);
+      await failed.text();
+    }
+
+    const blocked = await postJson(
+      `${ctx.baseUrl}/auth/login`,
+      { email: "nobody@example.com", password: "password123" },
+      undefined,
+      headers,
+    );
+    assert.equal(blocked.status, 429);
+    await blocked.text();
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("POST /auth/register ограничивает попытки с одного IP", async () => {
+  const ctx = await startServer();
+  const headers = { "x-forwarded-for": "203.0.113.40" };
+  try {
+    for (let i = 0; i < REGISTER_RATE_LIMIT; i += 1) {
+      const response = await postJson(
+        `${ctx.baseUrl}/auth/register`,
+        { email: "", password: "" },
+        undefined,
+        headers,
+      );
+      assert.equal(response.status, 400);
+      await response.text();
+    }
+
+    const blocked = await postJson(
+      `${ctx.baseUrl}/auth/register`,
+      { email: "new@example.com", password: "password123" },
+      undefined,
+      headers,
+    );
+
+    assert.equal(blocked.status, 429);
+    assert.deepEqual(await blocked.json(), { error: "too many requests" });
+    const retryAfter = Number(blocked.headers.get("retry-after"));
+    assert.ok(Number.isInteger(retryAfter));
+    assert.ok(retryAfter > 0);
+  } finally {
     await ctx.close();
   }
 });

@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { hashPassword, hashToken, newToken, verifyPassword } from "./auth.ts";
+import { FixedWindowRateLimiter } from "./rate-limit.ts";
 import type { Link, PublicUser, UserRecord } from "./types.ts";
 
 export type LinkStoreLike = {
@@ -26,6 +27,11 @@ export type AppDeps = {
 };
 
 export const SESSION_TTL_DAYS = 1;
+
+export const LOGIN_RATE_LIMIT = 10;
+export const LOGIN_RATE_WINDOW_MS = 5 * 60 * 1000;
+export const REGISTER_RATE_LIMIT = 5;
+export const REGISTER_RATE_WINDOW_MS = 60 * 60 * 1000;
 
 type JsonObject = Record<string, unknown>;
 
@@ -68,6 +74,34 @@ function getBearerToken(req: IncomingMessage): string | null {
   return match ? match[1] : null;
 }
 
+function isLoopback(address: string | undefined): boolean {
+  return (
+    address === "127.0.0.1" ||
+    address === "::1" ||
+    address === "::ffff:127.0.0.1"
+  );
+}
+
+function getClientIp(req: IncomingMessage): string {
+  const remoteAddress = req.socket.remoteAddress ?? "unknown";
+
+  // The app is only exposed on loopback, behind Caddy. Trust the forwarded
+  // address only when the direct connection comes from the local proxy.
+  if (!isLoopback(remoteAddress)) {
+    return remoteAddress;
+  }
+
+  const forwarded = req.headers["x-forwarded-for"];
+  if (typeof forwarded === "string") {
+    const first = forwarded.split(",")[0]?.trim();
+    if (first) {
+      return first;
+    }
+  }
+
+  return remoteAddress;
+}
+
 function isUniqueViolation(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -101,11 +135,28 @@ async function authenticate(
 }
 
 export function createApp({ links, users, sessions }: AppDeps) {
+  const loginRateLimiter = new FixedWindowRateLimiter(
+    LOGIN_RATE_LIMIT,
+    LOGIN_RATE_WINDOW_MS,
+  );
+  const registerRateLimiter = new FixedWindowRateLimiter(
+    REGISTER_RATE_LIMIT,
+    REGISTER_RATE_WINDOW_MS,
+  );
+
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
       const url = req.url ?? "";
 
       if (req.method === "POST" && url === "/auth/register") {
+        const clientIp = getClientIp(req);
+        const limit = registerRateLimiter.consume(clientIp);
+        if (!limit.allowed) {
+          res.setHeader("retry-after", String(limit.retryAfterSeconds));
+          sendError(res, 429, "too many requests");
+          return;
+        }
+
         const parsed = await readJsonBody(req);
         if (!parsed.ok) {
           sendError(res, 400, parsed.message);
@@ -147,6 +198,14 @@ export function createApp({ links, users, sessions }: AppDeps) {
       }
 
       if (req.method === "POST" && url === "/auth/login") {
+        const clientIp = getClientIp(req);
+        const limit = loginRateLimiter.consume(clientIp);
+        if (!limit.allowed) {
+          res.setHeader("retry-after", String(limit.retryAfterSeconds));
+          sendError(res, 429, "too many requests");
+          return;
+        }
+
         const parsed = await readJsonBody(req);
         if (!parsed.ok) {
           sendError(res, 400, parsed.message);
@@ -182,6 +241,7 @@ export function createApp({ links, users, sessions }: AppDeps) {
 
         const token = newToken();
         await sessions.create(hashToken(token), user.id, SESSION_TTL_DAYS);
+        loginRateLimiter.reset(clientIp);
         sendJson(res, 200, { token });
         return;
       }
