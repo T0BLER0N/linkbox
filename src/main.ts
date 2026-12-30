@@ -4,6 +4,7 @@ import { PgLinkStore } from "./pg-store.ts";
 import { PgSessionStore } from "./session-store.ts";
 import { PgUserStore } from "./user-store.ts";
 import { createApp } from "./app.ts";
+import { CachedHealthCheck, createDbHealthCheck } from "./health.ts";
 
 const port = Number(process.env.PORT ?? 3000);
 
@@ -16,10 +17,13 @@ const pool = new Pool({
 const links = new PgLinkStore(pool);
 const users = new PgUserStore(pool);
 const sessions = new PgSessionStore(pool);
+const health = new CachedHealthCheck(
+  createDbHealthCheck((sql) => pool.query(sql)),
+);
 
 await links.load();
 
-const app = createApp({ links, users, sessions });
+const app = createApp({ links, users, sessions, health });
 const server = createServer(app);
 
 server.listen(port, () => console.log(`http://localhost:${port}`));

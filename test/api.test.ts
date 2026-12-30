@@ -12,12 +12,18 @@ import {
 import { hashToken } from "../src/auth.ts";
 import { PgLinkStore } from "../src/pg-store.ts";
 import { FixedWindowRateLimiter } from "../src/rate-limit.ts";
+import {
+  CachedHealthCheck,
+  createDbHealthCheck,
+  type HealthCheckLike,
+} from "../src/health.ts";
 import { PgSessionStore } from "../src/session-store.ts";
 import { PgUserStore } from "../src/user-store.ts";
 import { createTestPool, resetDb } from "./helpers.ts";
 
 type StartOptions = {
   links?: LinkStoreLike;
+  health?: HealthCheckLike;
 };
 
 async function startServer(options: StartOptions = {}) {
@@ -30,7 +36,10 @@ async function startServer(options: StartOptions = {}) {
   await resetDb(pool);
 
   const links = options.links ?? pgLinks;
-  const server = createServer(createApp({ links, users, sessions }));
+  const health =
+    options.health ??
+    new CachedHealthCheck(createDbHealthCheck((sql) => pool.query(sql)));
+  const server = createServer(createApp({ links, users, sessions, health }));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
@@ -924,4 +933,68 @@ test("POST /auth/register ограничивает попытки с одног�
   } finally {
     await ctx.close();
   }
+});
+
+test("GET /health возвращает 200, когда приложение и БД доступны", async () => {
+  const ctx = await startServer();
+  try {
+    const response = await fetch(`${ctx.baseUrl}/health`);
+
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { status: "ok" });
+    assert.equal(response.headers.get("cache-control"), "no-store");
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("GET /health возвращает 503, когда проверка БД не проходит", async () => {
+  const ctx = await startServer({
+    health: {
+      check: async () => false,
+    },
+  });
+  try {
+    const response = await fetch(`${ctx.baseUrl}/health`);
+
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {
+      status: "error",
+      error: "database unavailable",
+    });
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("CachedHealthCheck кэширует успешный результат", async () => {
+  let calls = 0;
+  const health = new CachedHealthCheck(async () => {
+    calls += 1;
+  }, 60_000);
+
+  assert.equal(await health.check(), true);
+  assert.equal(await health.check(), true);
+  assert.equal(calls, 1);
+});
+
+test("CachedHealthCheck кэширует ошибку проверки", async () => {
+  let calls = 0;
+  const health = new CachedHealthCheck(async () => {
+    calls += 1;
+    throw new Error("database unavailable");
+  }, 60_000);
+
+  assert.equal(await health.check(), false);
+  assert.equal(await health.check(), false);
+  assert.equal(calls, 1);
+});
+
+test("createDbHealthCheck завершается ошибкой при таймауте", async () => {
+  const health = new CachedHealthCheck(
+    createDbHealthCheck(() => new Promise(() => {}), 10),
+    60_000,
+  );
+
+  assert.equal(await health.check(), false);
 });

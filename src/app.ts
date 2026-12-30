@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { hashPassword, hashToken, newToken, verifyPassword } from "./auth.ts";
+import type { HealthCheckLike } from "./health.ts";
 import { FixedWindowRateLimiter } from "./rate-limit.ts";
 import type { Link, PublicUser, UserRecord } from "./types.ts";
 
@@ -24,6 +25,7 @@ export type AppDeps = {
   links: LinkStoreLike;
   users: UserStoreLike;
   sessions: SessionStoreLike;
+  health: HealthCheckLike;
 };
 
 export const SESSION_TTL_DAYS = 1;
@@ -120,7 +122,7 @@ async function authenticate(
   return { userId, tokenHash };
 }
 
-export function createApp({ links, users, sessions }: AppDeps) {
+export function createApp({ links, users, sessions, health }: AppDeps) {
   const loginRateLimiter = new FixedWindowRateLimiter(
     LOGIN_RATE_LIMIT,
     LOGIN_RATE_WINDOW_MS,
@@ -133,6 +135,19 @@ export function createApp({ links, users, sessions }: AppDeps) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
       const url = req.url ?? "";
+
+      if (req.method === "GET" && url === "/health") {
+        res.setHeader("cache-control", "no-store");
+        if (await health.check()) {
+          sendJson(res, 200, { status: "ok" });
+        } else {
+          sendJson(res, 503, {
+            status: "error",
+            error: "database unavailable",
+          });
+        }
+        return;
+      }
 
       if (req.method === "POST" && url === "/auth/register") {
         const clientIp = getClientIp(req);

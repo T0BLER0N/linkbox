@@ -74,6 +74,15 @@ docker compose exec db psql -U postgres -d linkbox
 
 ## API
 
+Проверка доступности:
+
+| Метод | Путь      | Описание |
+|-------|-----------|----------|
+| `GET` | `/health` | Проверяет приложение и доступность PostgreSQL (`SELECT 1`). Не требует авторизации. Возвращает `200 { "status": "ok" }` или `503 { "status": "error", "error": "database unavailable" }`. |
+
+Проверка БД выполняется с таймаутом 2 секунды, результат кэшируется на 5 секунд.
+Ответ содержит заголовок `Cache-Control: no-store`.
+
 Авторизация:
 
 | Метод    | Путь              | Описание |
@@ -98,6 +107,7 @@ docker compose exec db psql -U postgres -d linkbox
 - `GET /links` — `200`, JSON-массив ссылок пользователя; без токена — `401`.
 - `POST /links` — `201`; `400` при некорректном JSON/данных; без токена — `401`.
 - `DELETE /links/:id` — `204`; `404`, если ссылка не найдена у текущего пользователя; без токена — `401`.
+- `GET /health` — `200`, если БД доступна; `503`, если проверка БД не прошла или истёк таймаут.
 - Прочие запросы — `404`.
 
 Ограничения частоты запросов:
@@ -186,6 +196,7 @@ src/pg-store.ts  — PgLinkStore (пул подключений передаёт
 src/user-store.ts — PgUserStore: пользователи в PostgreSQL
 src/session-store.ts — PgSessionStore: сессии в PostgreSQL
 src/schema.sql   — SQL-схема таблиц users, sessions и links
+src/health.ts    — проверка доступности БД с кэшированием и таймаутом
 src/app.ts       — HTTP API, auth-роуты и проверка Bearer-токена
 src/main.ts      — точка входа: создание Pool, хранилищ и HTTP-сервера
 test/helpers.ts  — создание тестового пула и очистка тестовой БД
