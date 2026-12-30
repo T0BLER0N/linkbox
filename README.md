@@ -43,6 +43,9 @@ $env:PORT = 4000; npm start
 
 ## Запуск в Docker Compose
 
+Порты сервисов публикуются только на `127.0.0.1` — для внешнего доступа нужен
+reverse proxy (Caddy/Nginx) с HTTPS.
+
 Собрать и запустить оба контейнера (PostgreSQL и приложение):
 
 ```powershell
