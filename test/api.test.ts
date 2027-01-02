@@ -6,13 +6,17 @@ import type { Pool } from "pg";
 import {
   createApp,
   HEALTH_RATE_LIMIT,
+  LINK_MUTATION_RATE_LIMIT,
   LOGIN_RATE_LIMIT,
   REGISTER_RATE_LIMIT,
+  WEBHOOK_RATE_LIMIT,
   type LinkStoreLike,
 } from "../src/app.ts";
 import { hashToken } from "../src/auth.ts";
 import { PgLinkStore } from "../src/pg-store.ts";
 import { FixedWindowRateLimiter } from "../src/rate-limit.ts";
+import { PgWebhookStore } from "../src/webhook-store.ts";
+import type { WebhookUrlPolicy } from "../src/webhook-url.ts";
 import {
   CachedHealthCheck,
   createDbHealthCheck,
@@ -25,6 +29,7 @@ import { createTestPool, resetDb } from "./helpers.ts";
 type StartOptions = {
   links?: LinkStoreLike;
   health?: HealthCheckLike;
+  webhookUrlPolicy?: WebhookUrlPolicy;
 };
 
 async function startServer(options: StartOptions = {}) {
@@ -32,6 +37,7 @@ async function startServer(options: StartOptions = {}) {
   const pgLinks = new PgLinkStore(pool);
   const users = new PgUserStore(pool);
   const sessions = new PgSessionStore(pool);
+  const webhooks = new PgWebhookStore(pool);
 
   await pgLinks.load();
   await resetDb(pool);
@@ -40,7 +46,19 @@ async function startServer(options: StartOptions = {}) {
   const health =
     options.health ??
     new CachedHealthCheck(createDbHealthCheck((sql) => pool.query(sql)));
-  const server = createServer(createApp({ links, users, sessions, health }));
+  const server = createServer(
+    createApp({
+      links,
+      users,
+      sessions,
+      health,
+      webhooks,
+      webhookUrlPolicy: options.webhookUrlPolicy ?? {
+        allowHttp: true,
+        allowPrivate: true,
+      },
+    }),
+  );
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
@@ -54,6 +72,7 @@ async function startServer(options: StartOptions = {}) {
     links,
     users,
     sessions,
+    webhooks,
     async close() {
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
@@ -1060,6 +1079,277 @@ test("GET /health ограничивает частоту запросов с о
       headers: { "x-forwarded-for": "203.0.113.61" },
     });
     assert.equal(otherIp.status, 200);
+    await otherIp.text();
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("POST/GET/DELETE /webhooks управляет webhook-URL пользователя", async () => {
+  const ctx = await startServer();
+  try {
+    const { token } = await authUser(ctx);
+
+    const created = await postJson(
+      `${ctx.baseUrl}/webhooks`,
+      { url: "https://webhook.example/hook" },
+      token,
+    );
+    assert.equal(created.status, 201);
+    const webhook = await created.json();
+    assert.equal(webhook.url, "https://webhook.example/hook");
+    assert.match(webhook.secret, /^[0-9a-f]{64}$/);
+    assert.ok(Number.isInteger(webhook.id));
+    assert.ok(Number.isFinite(Date.parse(webhook.createdAt)));
+
+    const listed = await fetch(`${ctx.baseUrl}/webhooks`, {
+      headers: authHeaders(token),
+    });
+    assert.equal(listed.status, 200);
+    const items = await listed.json();
+    assert.equal(items.length, 1);
+    assert.equal(items[0].url, "https://webhook.example/hook");
+    assert.equal("secret" in items[0], false);
+
+    const removed = await fetch(`${ctx.baseUrl}/webhooks/${webhook.id}`, {
+      method: "DELETE",
+      headers: authHeaders(token),
+    });
+    assert.equal(removed.status, 204);
+    await removed.text();
+
+    const after = await fetch(`${ctx.baseUrl}/webhooks`, {
+      headers: authHeaders(token),
+    });
+    assert.deepEqual(await after.json(), []);
+
+    const missing = await fetch(`${ctx.baseUrl}/webhooks/${webhook.id}`, {
+      method: "DELETE",
+      headers: authHeaders(token),
+    });
+    assert.equal(missing.status, 404);
+    await missing.text();
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("POST /webhooks проверяет URL, дубликаты и лимит", async () => {
+  const ctx = await startServer();
+  try {
+    const { token } = await authUser(ctx);
+
+    const invalid = await postJson(
+      `${ctx.baseUrl}/webhooks`,
+      { url: "not-a-url" },
+      token,
+    );
+    assert.equal(invalid.status, 400);
+    await invalid.text();
+
+    const credentials = await postJson(
+      `${ctx.baseUrl}/webhooks`,
+      { url: "https://user:password@webhook.example/hook" },
+      token,
+    );
+    assert.equal(credentials.status, 400);
+    assert.deepEqual(await credentials.json(), {
+      error: "webhook URL must not contain credentials",
+    });
+
+    const first = await postJson(
+      `${ctx.baseUrl}/webhooks`,
+      { url: "https://webhook.example/0" },
+      token,
+    );
+    assert.equal(first.status, 201);
+    await first.text();
+
+    const duplicate = await postJson(
+      `${ctx.baseUrl}/webhooks`,
+      { url: "https://webhook.example/0" },
+      token,
+    );
+    assert.equal(duplicate.status, 409);
+    assert.deepEqual(await duplicate.json(), {
+      error: "webhook already exists",
+    });
+
+    for (let i = 1; i < 5; i += 1) {
+      const created = await postJson(
+        `${ctx.baseUrl}/webhooks`,
+        { url: `https://webhook.example/${i}` },
+        token,
+      );
+      assert.equal(created.status, 201);
+      await created.text();
+    }
+
+    const sixth = await postJson(
+      `${ctx.baseUrl}/webhooks`,
+      { url: "https://webhook.example/5" },
+      token,
+    );
+    assert.equal(sixth.status, 409);
+    assert.deepEqual(await sixth.json(), {
+      error: "webhook limit reached",
+    });
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Создание и удаление ссылки создают webhook-доставки", async () => {
+  const ctx = await startServer();
+  try {
+    const { token } = await authUser(ctx);
+    const created = await postJson(
+      `${ctx.baseUrl}/webhooks`,
+      { url: "https://webhook.example/hook" },
+      token,
+    );
+    assert.equal(created.status, 201);
+    const webhook = await created.json();
+
+    const linkCreated = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://example.org", title: "Example" },
+      token,
+    );
+    assert.equal(linkCreated.status, 201);
+    const link = await linkCreated.json();
+
+    let deliveries = await fetch(
+      `${ctx.baseUrl}/webhooks/${webhook.id}/deliveries`,
+      { headers: authHeaders(token) },
+    );
+    assert.equal(deliveries.status, 200);
+    let items = await deliveries.json();
+    assert.equal(items.length, 1);
+    assert.equal(items[0].eventType, "link.created");
+    assert.equal(items[0].status, "pending");
+    assert.equal(items[0].payload.type, "link.created");
+    assert.equal(items[0].payload.data.link.id, link.id);
+    assert.equal(items[0].payload.data.link.url, "https://example.org");
+    assert.equal(items[0].payload.data.link.title, "Example");
+
+    const linkDeleted = await fetch(`${ctx.baseUrl}/links/${link.id}`, {
+      method: "DELETE",
+      headers: authHeaders(token),
+    });
+    assert.equal(linkDeleted.status, 204);
+    await linkDeleted.text();
+
+    deliveries = await fetch(
+      `${ctx.baseUrl}/webhooks/${webhook.id}/deliveries`,
+      { headers: authHeaders(token) },
+    );
+    assert.equal(deliveries.status, 200);
+    items = await deliveries.json();
+    assert.equal(items.length, 2);
+    assert.equal(items[0].eventType, "link.deleted");
+    assert.equal(items[0].payload.type, "link.deleted");
+    assert.equal(items[0].payload.data.link.id, link.id);
+    assert.notEqual(items[0].eventId, items[1].eventId);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("GET /webhooks/:id/deliveries проверяет владельца webhook", async () => {
+  const ctx = await startServer();
+  try {
+    const owner = await authUser(ctx, "owner@example.com");
+    const other = await authUser(ctx, "other@example.com");
+    const created = await postJson(
+      `${ctx.baseUrl}/webhooks`,
+      { url: "https://webhook.example/hook" },
+      owner.token,
+    );
+    assert.equal(created.status, 201);
+    const webhook = await created.json();
+
+    const deliveries = await fetch(
+      `${ctx.baseUrl}/webhooks/${webhook.id}/deliveries`,
+      { headers: authHeaders(other.token) },
+    );
+    assert.equal(deliveries.status, 404);
+    await deliveries.text();
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("Webhooks ограничивают частоту запросов с одного IP", async () => {
+  const ctx = await startServer();
+  try {
+    const { token } = await authUser(ctx);
+    const headers = {
+      ...authHeaders(token),
+      "x-forwarded-for": "203.0.113.70",
+    };
+
+    for (let i = 0; i < WEBHOOK_RATE_LIMIT; i += 1) {
+      const response = await fetch(`${ctx.baseUrl}/webhooks`, { headers });
+      assert.equal(response.status, 200);
+      await response.text();
+    }
+
+    const blocked = await fetch(`${ctx.baseUrl}/webhooks`, { headers });
+    assert.equal(blocked.status, 429);
+    assert.deepEqual(await blocked.json(), { error: "too many requests" });
+    const retryAfter = Number(blocked.headers.get("retry-after"));
+    assert.ok(Number.isInteger(retryAfter));
+    assert.ok(retryAfter > 0);
+
+    const otherIp = await fetch(`${ctx.baseUrl}/webhooks`, {
+      headers: {
+        ...authHeaders(token),
+        "x-forwarded-for": "203.0.113.71",
+      },
+    });
+    assert.equal(otherIp.status, 200);
+    await otherIp.text();
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("POST/DELETE /links ограничивают частоту запросов с одного IP", async () => {
+  const ctx = await startServer();
+  try {
+    const { token } = await authUser(ctx);
+
+    for (let i = 0; i < LINK_MUTATION_RATE_LIMIT; i += 1) {
+      const response = await postJson(
+        `${ctx.baseUrl}/links`,
+        { url: `https://example.org/${i}` },
+        token,
+        { "x-forwarded-for": "203.0.113.80" },
+      );
+      assert.equal(response.status, 201);
+      await response.text();
+    }
+
+    const blocked = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://example.org/blocked" },
+      token,
+      { "x-forwarded-for": "203.0.113.80" },
+    );
+    assert.equal(blocked.status, 429);
+    assert.deepEqual(await blocked.json(), { error: "too many requests" });
+    const retryAfter = Number(blocked.headers.get("retry-after"));
+    assert.ok(Number.isInteger(retryAfter));
+    assert.ok(retryAfter > 0);
+
+    const otherIp = await postJson(
+      `${ctx.baseUrl}/links`,
+      { url: "https://example.org/other-ip" },
+      token,
+      { "x-forwarded-for": "203.0.113.81" },
+    );
+    assert.equal(otherIp.status, 201);
     await otherIp.text();
   } finally {
     await ctx.close();

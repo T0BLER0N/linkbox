@@ -98,6 +98,10 @@ docker compose exec db psql -U postgres -d linkbox
 | `GET`    | `/links`      | Получить ссылки текущего пользователя. Требует Bearer-токен. |
 | `POST`   | `/links`      | Добавить ссылку. Тело: `{ "url": "...", "title": "..." }`. `title` необязателен. Требует Bearer-токен. |
 | `DELETE` | `/links/:id`  | Удалить свою ссылку по `id`. Требует Bearer-токен. |
+| `POST` | `/webhooks` | Добавить webhook-URL. Требует Bearer-токен. |
+| `GET` | `/webhooks` | Получить свои webhook-URL. Требует Bearer-токен. |
+| `DELETE` | `/webhooks/:id` | Удалить свой webhook-URL. Требует Bearer-токен. |
+| `GET` | `/webhooks/:id/deliveries` | Получить статусы доставок webhook-а. Требует Bearer-токен. |
 
 Все ошибки возвращаются в JSON-виде: `{ "error": "текст ошибки" }`.
 
@@ -116,6 +120,9 @@ docker compose exec db psql -U postgres -d linkbox
 - `POST /auth/login` — не более 10 запросов с одного IP за 5 минут; успешный вход
   сбрасывает счётчик для этого IP.
 - `GET /health` — не более 60 запросов с одного IP в минуту.
+- `POST/GET/DELETE /webhooks` и `GET /webhooks/:id/deliveries` — не более 60
+  запросов с одного IP в минуту.
+- `POST /links` и `DELETE /links/:id` — не более 60 запросов с одного IP в минуту.
 
 При превышении лимита возвращается `429`:
 
@@ -130,6 +137,142 @@ docker compose exec db psql -U postgres -d linkbox
 
 Новый `id` назначается PostgreSQL (`SERIAL`). Ссылки хранятся отдельно для каждого
 пользователя.
+
+## Webhooks
+
+У пользователя может быть до 5 webhook-URL. URL должны использовать HTTPS и
+указывать на публичный хост; localhost, приватные диапазоны, Tailscale-адреса и
+прочие внутренние адреса отклоняются.
+
+### Создать webhook
+
+```http
+POST /webhooks
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{ "url": "https://example.com/linkbox-webhook" }
+```
+
+Ответ `201`:
+
+```json
+{
+  "id": 1,
+  "url": "https://example.com/linkbox-webhook",
+  "secret": "<64 hex characters>",
+  "createdAt": "2027-01-02T12:00:00.000Z"
+}
+```
+
+`secret` возвращается только при создании и используется для HMAC-подписи.
+Повторное добавление того же URL возвращает `409`, шестой webhook — `409`
+`webhook limit reached`.
+
+### Получить список
+
+```http
+GET /webhooks
+Authorization: Bearer <token>
+```
+
+Секрет в списке не возвращается.
+
+### Удалить webhook
+
+```http
+DELETE /webhooks/:id
+Authorization: Bearer <token>
+```
+
+Возвращает `204` или `404`.
+
+### События
+
+Webhook отправляется при изменении ссылки:
+
+- `link.created` — после `POST /links`;
+- `link.deleted` — после `DELETE /links/:id`.
+
+Пример payload:
+
+```json
+{
+  "id": "2d5fd0a8-13d8-4a19-a05e-9e4b7842e7f1",
+  "type": "link.created",
+  "createdAt": "2027-01-02T12:00:00.000Z",
+  "data": {
+    "link": {
+      "id": 15,
+      "url": "https://example.org",
+      "title": "Example",
+      "createdAt": "2027-01-02T11:59:59.000Z"
+    }
+  }
+}
+```
+
+Запрос отправляется методом `POST` с заголовками:
+
+```text
+Content-Type: application/json
+User-Agent: Linkbox-Webhook/1.0
+X-Linkbox-Event: link.created
+X-Linkbox-Delivery: 42
+X-Linkbox-Timestamp: 1798886400
+X-Linkbox-Signature: t=1798886400,v1=<hex>
+```
+
+Подпись считается как:
+
+```text
+HMAC-SHA256(secret, "<timestamp>.<raw request body>")
+```
+
+Если несколько webhook-URL принадлежат пользователю, одно событие создаёт
+отдельную доставку для каждого URL. Доставка выполняется асинхронно через
+таблицу `webhook_deliveries`; при ошибке выполняются повторы с задержками
+1s, 5s, 30s, 2m, 10m. Всего выполняется до 6 попыток. Статусы:
+
+```text
+pending -> retrying -> delivered
+                    -> failed
+```
+
+Доставка имеет семантику `at-least-once`: один и тот же `event.id` и
+`X-Linkbox-Delivery` могут прийти повторно, поэтому получатель должен
+дедуплицировать события.
+
+### Статусы доставок
+
+```http
+GET /webhooks/:id/deliveries
+Authorization: Bearer <token>
+```
+
+Возвращает последние до 50 доставок webhook-а с полями `eventId`, `eventType`,
+`status`, `attempts`, `nextAttemptAt`, `lastStatusCode`, `lastError` и
+`deliveredAt`.
+
+### Локальная проверка через Cloudflare Tunnel
+
+В репозитории есть локальный приёмник с web-интерфейсом:
+
+```powershell
+npm run webhook-receiver -- --port 8787 --secret <secret из POST /webhooks>
+```
+
+Он слушает `http://127.0.0.1:8787` и показывает входящие запросы, заголовки,
+тело и результат проверки HMAC. Для доступа из интернета:
+
+```powershell
+& 'D:\Programms\cloudflared\cloudflared.exe' tunnel --url http://127.0.0.1:8787
+```
+
+Полученный публичный HTTPS-адрес можно указать в `POST /webhooks`. Чтобы
+проверить ретраи, добавьте к URL `?status=500` и после первой неудачной
+попытки откройте обычный URL без параметра (или остановите приёмник, а
+затем снова запустите).
 
 ### Примеры запросов (PowerShell / curl.exe)
 
@@ -160,6 +303,8 @@ curl.exe -s -i -X POST http://localhost:3000/auth/logout -H "Authorization: Bear
 - `users` — пользователи с уникальным email и хэшем пароля;
 - `sessions` — сессии с хэшем токена, привязкой к пользователю и сроком действия (1 день);
 - `links` — ссылки, привязанные к `user_id`.
+- `webhooks` — URL и HMAC-секреты подписок пользователя;
+- `webhook_deliveries` — outbox-очередь и статусы доставок.
 
 Схема создаётся из `src/schema.sql` при старте приложения. Пароль и адрес подключения
 лежат в локальном `.env` (добавлен в `.gitignore`).
@@ -196,12 +341,17 @@ src/auth.ts      — хэширование паролей, проверка п�
 src/pg-store.ts  — PgLinkStore (пул подключений передаётся из main.ts)
 src/user-store.ts — PgUserStore: пользователи в PostgreSQL
 src/session-store.ts — PgSessionStore: сессии в PostgreSQL
-src/schema.sql   — SQL-схема таблиц users, sessions и links
+src/webhook-store.ts — webhook-URL и статусы доставок
+src/webhook-url.ts — проверка URL и защита от SSRF
+src/webhook-worker.ts — асинхронная доставка, ретраи и HMAC
+src/schema.sql   — SQL-схема таблиц users, sessions, links, webhooks и webhook_deliveries
 src/health.ts    — проверка доступности БД с кэшированием и таймаутом
 src/app.ts       — HTTP API, auth-роуты и проверка Bearer-токена
 src/main.ts      — точка входа: создание Pool, хранилищ и HTTP-сервера
 test/helpers.ts  — создание тестового пула и очистка тестовой БД
 test/api.test.ts — интеграционные тесты HTTP API
+test/webhooks.test.ts — тесты валидации URL и доставки webhooks
+scripts/webhook-receiver.mjs — локальный получатель для проверки webhooks
 Dockerfile       — образ Node.js для запуска приложения
 .dockerignore    — файлы, не попадающие в образ
 docker-compose.yml — запуск приложения и PostgreSQL через Docker Compose

@@ -14,5 +14,8 @@ export function createTestPool(): Pool {
 }
 
 export async function resetDb(pool: Pool): Promise<void> {
-  await pool.query("TRUNCATE sessions, users, links RESTART IDENTITY CASCADE");
+  await pool.query(
+    `TRUNCATE webhook_deliveries, webhooks, sessions, users, links
+     RESTART IDENTITY CASCADE`,
+  );
 }

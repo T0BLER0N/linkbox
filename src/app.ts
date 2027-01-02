@@ -1,8 +1,25 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { randomBytes } from "node:crypto";
 import { hashPassword, hashToken, newToken, verifyPassword } from "./auth.ts";
 import type { HealthCheckLike } from "./health.ts";
 import { FixedWindowRateLimiter } from "./rate-limit.ts";
-import type { Link, PublicUser, UserRecord } from "./types.ts";
+import type {
+  Link,
+  PublicUser,
+  UserRecord,
+  Webhook,
+  WebhookDelivery,
+  WebhookSummary,
+} from "./types.ts";
+import {
+  validateWebhookUrl,
+  WebhookUrlError,
+  type WebhookUrlPolicy,
+} from "./webhook-url.ts";
+import {
+  WebhookDuplicateError,
+  WebhookLimitError,
+} from "./webhook-store.ts";
 
 export type LinkStoreLike = {
   all(userId: number): Promise<Link[]>;
@@ -21,11 +38,24 @@ export type SessionStoreLike = {
   remove(tokenHash: string): Promise<boolean>;
 };
 
+export type WebhookStoreLike = {
+  create(userId: number, url: string, secret: string): Promise<Webhook>;
+  list(userId: number): Promise<WebhookSummary[]>;
+  remove(userId: number, id: number): Promise<boolean>;
+  listDeliveries(
+    userId: number,
+    webhookId: number,
+    limit?: number,
+  ): Promise<WebhookDelivery[] | null>;
+};
+
 export type AppDeps = {
   links: LinkStoreLike;
   users: UserStoreLike;
   sessions: SessionStoreLike;
   health: HealthCheckLike;
+  webhooks: WebhookStoreLike;
+  webhookUrlPolicy?: WebhookUrlPolicy;
 };
 
 export const SESSION_TTL_DAYS = 1;
@@ -36,6 +66,10 @@ export const REGISTER_RATE_LIMIT = 5;
 export const REGISTER_RATE_WINDOW_MS = 60 * 60 * 1000;
 export const HEALTH_RATE_LIMIT = 60;
 export const HEALTH_RATE_WINDOW_MS = 60 * 1000;
+export const LINK_MUTATION_RATE_LIMIT = 60;
+export const LINK_MUTATION_RATE_WINDOW_MS = 60 * 1000;
+export const WEBHOOK_RATE_LIMIT = 60;
+export const WEBHOOK_RATE_WINDOW_MS = 60 * 1000;
 
 type JsonObject = Record<string, unknown>;
 
@@ -129,7 +163,14 @@ async function authenticate(
   return { userId, tokenHash };
 }
 
-export function createApp({ links, users, sessions, health }: AppDeps) {
+export function createApp({
+  links,
+  users,
+  sessions,
+  health,
+  webhooks,
+  webhookUrlPolicy,
+}: AppDeps) {
   const loginRateLimiter = new FixedWindowRateLimiter(
     LOGIN_RATE_LIMIT,
     LOGIN_RATE_WINDOW_MS,
@@ -141,6 +182,14 @@ export function createApp({ links, users, sessions, health }: AppDeps) {
   const healthRateLimiter = new FixedWindowRateLimiter(
     HEALTH_RATE_LIMIT,
     HEALTH_RATE_WINDOW_MS,
+  );
+  const linkMutationRateLimiter = new FixedWindowRateLimiter(
+    LINK_MUTATION_RATE_LIMIT,
+    LINK_MUTATION_RATE_WINDOW_MS,
+  );
+  const webhookRateLimiter = new FixedWindowRateLimiter(
+    WEBHOOK_RATE_LIMIT,
+    WEBHOOK_RATE_WINDOW_MS,
   );
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -281,6 +330,19 @@ export function createApp({ links, users, sessions, health }: AppDeps) {
 
       const isLinksUrl = url === "/links" || url.startsWith("/links/");
       if (isLinksUrl) {
+        const isLinkMutation =
+          (req.method === "POST" && url === "/links") ||
+          (req.method === "DELETE" && /^\/links\/\d+$/.test(url));
+        if (isLinkMutation) {
+          const clientIp = getClientIp(req);
+          const limit = linkMutationRateLimiter.consume(clientIp);
+          if (!limit.allowed) {
+            res.setHeader("retry-after", String(limit.retryAfterSeconds));
+            sendError(res, 429, "too many requests");
+            return;
+          }
+        }
+
         const auth = await authenticate(req, sessions);
         if (!auth) {
           sendError(res, 401, "unauthorized");
@@ -330,6 +392,116 @@ export function createApp({ links, users, sessions, health }: AppDeps) {
             }
             return;
           }
+        }
+
+        sendError(res, 404, "not found");
+        return;
+      }
+
+      const isWebhooksUrl =
+        url === "/webhooks" || url.startsWith("/webhooks/");
+      if (isWebhooksUrl) {
+        const clientIp = getClientIp(req);
+        const limit = webhookRateLimiter.consume(clientIp);
+        if (!limit.allowed) {
+          res.setHeader("retry-after", String(limit.retryAfterSeconds));
+          sendError(res, 429, "too many requests");
+          return;
+        }
+
+        const auth = await authenticate(req, sessions);
+        if (!auth) {
+          sendError(res, 401, "unauthorized");
+          return;
+        }
+
+        if (req.method === "POST" && url === "/webhooks") {
+          const parsed = await readJsonBody(req);
+          if (!parsed.ok) {
+            sendError(res, 400, parsed.message);
+            return;
+          }
+          if (!isJsonObject(parsed.value)) {
+            sendError(res, 400, "request body must be a JSON object");
+            return;
+          }
+
+          const rawUrl = parsed.value.url;
+          if (typeof rawUrl !== "string" || rawUrl.trim() === "") {
+            sendError(res, 400, "`url` must be a non-empty string");
+            return;
+          }
+
+          let targetUrl: URL;
+          try {
+            targetUrl = await validateWebhookUrl(
+              rawUrl,
+              webhookUrlPolicy,
+            );
+          } catch (error) {
+            if (error instanceof WebhookUrlError) {
+              sendError(res, 400, error.message);
+              return;
+            }
+            throw error;
+          }
+
+          const secret = randomBytes(32).toString("hex");
+          try {
+            const created = await webhooks.create(
+              auth.userId,
+              targetUrl.toString(),
+              secret,
+            );
+            sendJson(res, 201, created);
+          } catch (error) {
+            if (error instanceof WebhookLimitError) {
+              sendError(res, 409, "webhook limit reached");
+              return;
+            }
+            if (error instanceof WebhookDuplicateError) {
+              sendError(res, 409, "webhook already exists");
+              return;
+            }
+            throw error;
+          }
+          return;
+        }
+
+        if (req.method === "GET" && url === "/webhooks") {
+          sendJson(res, 200, await webhooks.list(auth.userId));
+          return;
+        }
+
+        const deliveriesMatch = /^\/webhooks\/(\d+)\/deliveries$/.exec(
+          url,
+        );
+        if (req.method === "GET" && deliveriesMatch) {
+          const deliveries = await webhooks.listDeliveries(
+            auth.userId,
+            Number(deliveriesMatch[1]),
+          );
+          if (deliveries === null) {
+            sendError(res, 404, "webhook not found");
+            return;
+          }
+          sendJson(res, 200, deliveries);
+          return;
+        }
+
+        const webhookMatch = /^\/webhooks\/(\d+)$/.exec(url);
+        if (req.method === "DELETE" && webhookMatch) {
+          const removed = await webhooks.remove(
+            auth.userId,
+            Number(webhookMatch[1]),
+          );
+          if (removed) {
+            res.statusCode = 204;
+            res.end();
+          } else {
+            sendError(res, 404, "webhook not found");
+          }
+          return;
         }
 
         sendError(res, 404, "not found");
