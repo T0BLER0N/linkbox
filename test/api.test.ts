@@ -854,6 +854,42 @@ test("POST /auth/login считает лимит отдельно для каж�
   }
 });
 
+test("POST /auth/login игнорирует поддельный первый IP в X-Forwarded-For", async () => {
+  const ctx = await startServer();
+  try {
+    for (let i = 0; i < LOGIN_RATE_LIMIT; i += 1) {
+      const response = await postJson(
+        `${ctx.baseUrl}/auth/login`,
+        { email: "nobody@example.com", password: "password123" },
+        undefined,
+        { "x-forwarded-for": `198.51.100.${i + 1}, 203.0.113.50` },
+      );
+      assert.equal(response.status, 401);
+      await response.text();
+    }
+
+    const blocked = await postJson(
+      `${ctx.baseUrl}/auth/login`,
+      { email: "nobody@example.com", password: "password123" },
+      undefined,
+      { "x-forwarded-for": "198.51.100.99, 203.0.113.50" },
+    );
+    assert.equal(blocked.status, 429);
+    await blocked.text();
+
+    const otherIp = await postJson(
+      `${ctx.baseUrl}/auth/login`,
+      { email: "nobody@example.com", password: "password123" },
+      undefined,
+      { "x-forwarded-for": "198.51.100.99, 203.0.113.51" },
+    );
+    assert.equal(otherIp.status, 401);
+    await otherIp.text();
+  } finally {
+    await ctx.close();
+  }
+});
+
 test("Успешный вход сбрасывает счётчик неудачных попыток для IP", async () => {
   const ctx = await startServer();
   const headers = { "x-forwarded-for": "203.0.113.30" };

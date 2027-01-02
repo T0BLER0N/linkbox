@@ -80,12 +80,17 @@ function getBearerToken(req: IncomingMessage): string | null {
 
 function getClientIp(req: IncomingMessage): string {
   // The app is only reachable through Caddy (the Docker port is bound to
-  // 127.0.0.1), so its X-Forwarded-For value is the authoritative client IP.
+  // 127.0.0.1). Caddy overwrites X-Forwarded-For, but take the last entry so a
+  // proxy that appends the client IP cannot be bypassed with a forged prefix.
   const forwarded = req.headers["x-forwarded-for"];
   if (typeof forwarded === "string") {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first) {
-      return first;
+    const parts = forwarded
+      .split(",")
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    const last = parts[parts.length - 1];
+    if (last) {
+      return last;
     }
   }
 
